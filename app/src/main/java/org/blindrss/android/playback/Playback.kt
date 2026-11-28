@@ -281,7 +281,7 @@ class PlayerController private constructor(private val ctx: Context, private val
 object Downloads {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("downloads", Context.MODE_PRIVATE)
     suspend fun enqueue(ctx: Context, a: ArticleEntity) {
-        val url = a.mediaUrl ?: if (Ytdl.supported()) withContext(Dispatchers.IO) { Ytdl.streamUrlBlocking(ctx, a.url) } else throw IOException("No episode audio to download")
+        val url = a.mediaUrl ?: if (Ytdl.supported() || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url)) withContext(Dispatchers.IO) { Ytdl.streamUrlBlocking(ctx, a.url) } else throw IOException("No episode audio to download")
         val ext = if (a.mediaUrl == null) "m4a" else Uri.parse(url).lastPathSegment?.substringAfterLast('.', "")?.takeIf { it.length in 2..4 } ?: "mp3"
         val req = DownloadManager.Request(Uri.parse(url)).setTitle(a.title).setDescription("BlindRSS episode")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)

@@ -141,8 +141,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val a = ArticleEntity(id = org.blindrss.android.feed.FeedParser.stableId("open-media", u), feedId = 0, title = u, url = u,
             date = System.currentTimeMillis(), mediaUrl = if (direct) u else null, mediaType = if (direct) "audio" else null)
         play(a) }
-    // Episodes, and pages yt-dlp can play (YouTube and similar) on supported devices.
-    fun canPlay(a: ArticleEntity) = a.mediaUrl != null || (Ytdl.supported() && (isYouTube(a.url) || org.blindrss.android.feed.MediaSites.isPlayablePage(a.url)))
+    // Episodes, YouTube videos (InnerTube, every device), and pages yt-dlp can play on supported devices.
+    fun canPlay(a: ArticleEntity) = a.mediaUrl != null || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url) || (Ytdl.supported() && (isYouTube(a.url) || org.blindrss.android.feed.MediaSites.isPlayablePage(a.url)))
     fun play(a: ArticleEntity) { viewModelScope.launch { try { player.play(a); announce(if (a.mediaUrl == null) "Loading audio: ${a.title}" else "Playing: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Playback failed: ${e.message}") } } }
     fun playNext(a: ArticleEntity) { viewModelScope.launch { try { player.playNext(a); announce("Playing next: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not play next: ${e.message}") } } }
     fun enqueue(a: ArticleEntity) { viewModelScope.launch { try { player.enqueue(a); announce("Added to Up next: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not add to Up next: ${e.message}") } } }
@@ -172,7 +172,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 when (repo.settings.youtubeOpenMode.first()) {
                     "SMARTTUBE" -> { if (!launchPackage(ctx, a.url, listOf("org.smarttube.stable", "org.smarttube.beta", "com.liskovsoft.smarttubetv", "com.tehmazmaz.smarttubenext"))) { announce("SmartTube is not installed. Opening in browser."); launchBrowser(ctx, a.url) } }
                     "BROWSER" -> launchBrowser(ctx, a.url)
-                    "IN_APP" -> if (Ytdl.supported()) { player.play(a); announce("Loading audio: ${a.title}"); nav.navigate("player") } else nav.navigate("reader/${android.net.Uri.encode(a.id)}")
+                    "IN_APP" -> if (Ytdl.supported() || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url)) { player.play(a); announce("Loading audio: ${a.title}"); nav.navigate("player") } else nav.navigate("reader/${android.net.Uri.encode(a.id)}")
                     else -> { if (!launchPackage(ctx, a.url, listOf("com.google.android.youtube"))) launchBrowser(ctx, a.url) }
                 }
                 return@launch

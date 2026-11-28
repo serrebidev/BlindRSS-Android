@@ -1,0 +1,113 @@
+// Copyright (c) serrebidev and contributors
+// This file is part of BlindRSS
+// SPDX-License-Identifier: MIT
+package org.blindrss.android.playback
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.blindrss.android.feed.YoutubeText
+import org.json.JSONObject
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+// YouTube audio without yt-dlp: port of foo_ytpyp's lib_YTPYP player resolve (github.com/amanKG777/foo_ytpyp,
+// MIT, (c) 2026 Aman Kumar Gupta), same as desktop core/youtube_innertube.py. YouTube's app clients (Vision Pro,
+// iPhone, Android VR) get plain googlevideo URLs from InnerTube "player": no cipher, no JavaScript, one ~0.1 s
+// request, and no bundled Python, so it works on every device. yt-dlp stays the fallback. Calls block.
+object YouTubeInnertube {
+    private const val VISIONOS_UA = "com.google.visionos.youtube/1.02(RealityDevice14,1; U; CPU visionOS 25_6_0 like Mac OS X; GB)"
+    private const val IOS_UA = "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X; en_US)"
+    private const val GOOGLEAPIS_PLAYER = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
+    private const val ANDROID_VR_PLAYER = "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+    private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
+    private val random = SecureRandom()
+    // Reuse a URL while under 3 h old and over 10 min before its expire=.
+    private val cache = ConcurrentHashMap<String, Pair<String, Long>>()
+    @Volatile private var visitor: Pair<String, Long>? = null
+
+    private fun nonce(n: Int) = String(CharArray(n) { ALPHABET[random.nextInt(ALPHABET.length)] })
+
+    private fun visionClient() = JSONObject(mapOf("clientName" to "VISIONOS", "clientVersion" to "1.02", "clientScreen" to "WATCH",
+        "platform" to "MOBILE", "deviceMake" to "Apple", "deviceModel" to "RealityDevice14,1", "osName" to "visionOS",
+        "osVersion" to "25.6.0.23O471", "hl" to "en-GB", "gl" to "GB", "utcOffsetMinutes" to 0))
+
+    private fun post(url: String, body: JSONObject, ua: String): JSONObject {
+        val req = Request.Builder().url(url).header("User-Agent", ua).header("X-Goog-Api-Format-Version", "2")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        http.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
+            return JSONObject(r.body?.string() ?: "{}")
+        }
+    }
+
+    private fun visitorData(): String {
+        visitor?.let { (v, at) -> if (System.currentTimeMillis() - at < 86_400_000L) return v }
+        val v = try { post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            JSONObject().put("context", JSONObject().put("client", visionClient())), VISIONOS_UA)
+            .optJSONObject("responseContext")?.optString("visitorData").orEmpty() } catch (_: Exception) { "" }
+        if (v.isNotEmpty()) visitor = v to System.currentTimeMillis()
+        return v
+    }
+
+    private fun request(client: String, id: String): Pair<JSONObject, String> {
+        val body = JSONObject().put("videoId", id).put("contentCheckOk", true).put("racyCheckOk", true)
+        return when (client) {
+            "VISIONOS" -> {
+                val cpn = nonce(16)
+                val ctx = visionClient().also { c -> visitorData().takeIf { it.isNotEmpty() }?.let { c.put("visitorData", it) } }
+                body.put("context", JSONObject().put("client", ctx).put("request", JSONObject().put("useSsl", true))
+                    .put("user", JSONObject().put("lockedSafetyMode", false))).put("cpn", cpn)
+                post("$GOOGLEAPIS_PLAYER&t=${nonce(12)}&id=$id", body, VISIONOS_UA) to cpn
+            }
+            "IOS" -> {
+                val cpn = nonce(16)
+                body.put("context", JSONObject().put("client", JSONObject(mapOf("clientName" to "IOS", "clientVersion" to "21.03.2",
+                    "deviceMake" to "Apple", "deviceModel" to "iPhone16,2", "osName" to "iOS", "osVersion" to "18.7.2.22H124",
+                    "hl" to "en", "gl" to "US")))).put("cpn", cpn)
+                post(GOOGLEAPIS_PLAYER, body, IOS_UA) to cpn
+            }
+            else -> {
+                body.put("context", JSONObject().put("client", JSONObject(mapOf("clientName" to "ANDROID_VR",
+                    "clientVersion" to "1.56.21", "hl" to "en", "gl" to "US"))))
+                post(ANDROID_VR_PLAYER, body, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)") to ""
+            }
+        }
+    }
+
+    // Best audio URL in one player response, or null. Original-language track over AI dubs, normal over DRC
+    // audio, then AAC/m4a (what downloads save as and what every Android decoder plays), then bitrate.
+    fun pickAudioUrl(id: String, cpn: String, data: JSONObject): String? {
+        if (data.optJSONObject("playabilityStatus")?.optString("status") != "OK") return null
+        val returned = data.optJSONObject("videoDetails")?.optString("videoId").orEmpty()
+        if (returned.isNotEmpty() && returned != id) return null
+        val formats = data.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
+        val best = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+            .filter { it.optString("mimeType").startsWith("audio/") && it.optString("url").isNotEmpty() }
+            .maxWithOrNull(compareBy<JSONObject>(
+                { f -> f.optJSONObject("audioTrack")?.let { it.optBoolean("audioIsDefault") || "original" in it.optString("displayName").lowercase() } ?: true },
+                { !it.optBoolean("isDrc") },
+                { it.optString("mimeType").startsWith("audio/mp4") },
+                { it.optLong("bitrate") })) ?: return null
+        val url = best.getString("url")
+        // Without the playback nonce googlevideo throttles or cuts the stream off.
+        return if (cpn.isEmpty() || "cpn=" in url) url else url + (if ('?' in url) "&" else "?") + "cpn=$cpn"
+    }
+
+    fun streamUrl(pageUrl: String): String? {
+        val id = YoutubeText.videoId(pageUrl).ifEmpty { return null }
+        val now = System.currentTimeMillis()
+        cache[id]?.let { (url, at) ->
+            val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            if (now - at < 3 * 3_600_000L && (expire == 0L || now / 1000 + 600 < expire)) return url
+        }
+        for (client in listOf("VISIONOS", "IOS", "ANDROID_VR")) {
+            val url = try { request(client, id).let { (data, cpn) -> pickAudioUrl(id, cpn, data) } } catch (_: Exception) { null }
+            if (url != null) { cache[id] = url to now; return url }
+        }
+        return null
+    }
+}

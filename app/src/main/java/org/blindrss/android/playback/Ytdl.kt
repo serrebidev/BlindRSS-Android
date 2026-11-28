@@ -70,7 +70,9 @@ object Ytdl {
     }
 
     // Direct audio address for a page: m4a first (plays everywhere without conversion), else any audio.
+    // YouTube goes through InnerTube first (no yt-dlp, any device); yt-dlp is the fallback.
     fun streamUrlBlocking(ctx: Context, pageUrl: String): String {
+        YouTubeInnertube.streamUrl(pageUrl)?.let { return it }
         streams[pageUrl]?.let { (url, at) -> if (System.currentTimeMillis() - at < 3_600_000L) return url }
         init(ctx)
         val req = YoutubeDLRequest(pageUrl).addOption("-f", "bestaudio[ext=m4a]/bestaudio/best[acodec!=none]")
