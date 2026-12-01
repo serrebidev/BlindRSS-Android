@@ -176,11 +176,92 @@ object PodcastChapters {
 }
 
 object FullText {
+    fun hostOf(url: String): String = try { java.net.URI(url.trim()).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+    fun hostIs(host: String, vararg domains: String) = domains.any { host == it || host.endsWith(".$it") }
+    private val registerKickers = setOf("security", "ai + ml", "ai and ml", "software", "systems", "networks", "storage", "devops", "personal tech", "science", "offbeat", "on-prem", "off-prem", "special features", "bootnotes", "emergent tech", "public sector", "legal", "cso", "spotlight")
+    // CSS quizzes (How-To Geek div.vq): a block of radio inputs spanning 3+
+    // question names is a quiz, not article text. Group by immediate parent;
+    // a parent holding 3+ distinct names goes, unless it is (or wraps) the
+    // article body itself. Fewer than 3 distinct names page-wide: a poll, keep.
+    private fun stripQuizzes(doc: org.jsoup.nodes.Document) {
+        val radios = doc.select("input").filter { it.attr("type").equals("radio", true) && it.attr("name").isNotBlank() }
+        if (radios.map { it.attr("name") }.distinct().size < 3) return
+        for ((parent, group) in radios.groupBy { it.parent() }) {
+            if (parent == null || group.map { it.attr("name") }.distinct().size < 3) continue
+            if (parent.tagName().lowercase() in setOf("html", "body", "main", "article", "form")) continue
+            if (parent.select("article, main").isNotEmpty()) continue
+            parent.remove()
+        }
+    }
+    // The Register: the real story is the <article> with the most paragraph
+    // text; emit its leaf p/li blocks, dropping a section-name kicker first.
+    private fun registerExtract(doc: org.jsoup.nodes.Document): List<Pair<String, String>>? {
+        val article = doc.select("article").maxByOrNull { a -> a.select("p").sumOf { it.text().trim().length } } ?: return null
+        val blocks = mutableListOf<Pair<String, String>>()
+        var firstP = -1
+        for (el in article.select("p, li")) {
+            if (el.select("p, li").isNotEmpty()) continue
+            val t = el.text().trim(); if (t.isBlank()) continue
+            if (el.tagName() == "p" && firstP < 0) firstP = blocks.size
+            if (blocks.lastOrNull()?.second != t) blocks += "p" to t
+        }
+        if (firstP in blocks.indices && blocks[firstP].second.lowercase() in registerKickers) blocks.removeAt(firstP)
+        return if (blocks.sumOf { it.second.length } >= 300) blocks else null
+    }
+    // Site text strips on the extracted blocks (desktop site rules). A drop
+    // regex removes any block it matches; a truncate regex removes its block
+    // and every block after it. Never empties the article: if stripping would
+    // leave nothing, the unstripped blocks win.
+    private fun stripBlocks(blocks: List<Pair<String, String>>, host: String): List<Pair<String, String>> {
+        if (host.isEmpty()) return blocks
+        val drops = mutableListOf<Regex>(); val truncs = mutableListOf<Regex>()
+        fun drop(p: String, dotAll: Boolean = false) { drops += if (dotAll) Regex(p, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)) else Regex(p, RegexOption.IGNORE_CASE) }
+        fun trunc(p: String) { truncs += Regex(p, RegexOption.IGNORE_CASE) }
+        when {
+            hostIs(host, "9to5mac.com") -> {
+                drop("FTC:\\s*We\\s+use\\s+income\\s+earning\\s+auto\\s+affiliate\\s+links\\..*?More\\.")
+                drop("You(?:’|')re\\s+reading\\s+9to5Mac\\s*(?:—|-).*?(?:loop\\.|channel)", dotAll = true)
+                drop("Check\\s+out\\s+our\\s+exclusive\\s+stories,.*?(?:channel|loop\\.)", dotAll = true)
+                trunc("^Worth\\s+checking\\s+out\\s+on\\s+Amazon\\b")
+                trunc("^Follow\\s+[A-Z][^:\\n]{0,60}:\\s*(?:Threads|Bluesky|Instagram|Mastodon)\\b")
+            }
+            hostIs(host, "9to5google.com") -> trunc("^Join\\s+9to5Google\\s+Pro\\s+to\\s+get\\s+more\\b")
+            hostIs(host, "9to5toys.com") -> trunc("^You(?:’|')re\\s+reading\\s+9to5Toys\\s*(?:—|-)")
+            hostIs(host, "thepostmillennial.com") -> trunc("^Join\\s+and\\s+support\\s+independent\\s+free\\s+thinkers!")
+            hostIs(host, "news.sky.com") -> {
+                // Inline related-stories widget flattened to one line; a prose
+                // sentence mentioning the label mid-sentence does not match ^.
+                val inline = Regex("^\\s*more\\s+from\\s+sky\\s+news(?:\\s+entertainment)?\\s*[:–—-]\\s*\\S", RegexOption.IGNORE_CASE)
+                val kept = blocks.filterNot { inline.containsMatchIn(it.second) }
+                var out = if (kept.isNotEmpty()) kept else blocks
+                val footer = Regex("^\\s*more\\s+from\\s+sky\\s+news(?:\\s+entertainment)?\\s*[:–—-]?\\s*$", RegexOption.IGNORE_CASE)
+                val at = out.indexOfFirst { footer.matches(it.second) }
+                if (at > 0) out = out.subList(0, at)
+                return if (out.isEmpty()) blocks else out
+            }
+            else -> return blocks
+        }
+        var out = blocks.filterNot { b -> drops.any { it.containsMatchIn(b.second) } }
+        val at = out.indexOfFirst { b -> truncs.any { it.containsMatchIn(b.second) } }
+        if (at >= 0) out = out.subList(0, at)
+        return if (out.isEmpty()) blocks else out
+    }
+    private fun render(blocks: List<Pair<String, String>>): String {
+        val sb = StringBuilder()
+        for ((tag, t) in blocks) sb.append("<").append(tag).append(">").append(esc(t)).append("</").append(tag).append(">")
+        return sb.toString()
+    }
     // Readability-style extraction: score containers by real paragraph text,
     // penalize link-heavy boilerplate, then emit headings/paragraphs in order.
-    fun extract(html: String): String {
+    fun extract(html: String): String = extract(html, "")
+    fun extract(html: String, url: String): String {
+        val host = hostOf(url)
         val doc = org.jsoup.Jsoup.parse(html)
+        stripQuizzes(doc)
+        if (hostIs(host, "rebelnews.com")) doc.select("section.posts-profile").remove()
+        if (hostIs(host, "thepostmillennial.com")) doc.select("section.contributions-container").remove()
         doc.select("script, style, nav, header, footer, aside, form, iframe, noscript, button, select, textarea").remove()
+        if (hostIs(host, "theregister.com", "theregister.co.uk")) registerExtract(doc)?.let { return render(stripBlocks(it, host)) }
         val candidates = doc.select("article, main, div, section")
         val scores = mutableMapOf<org.jsoup.nodes.Element, Double>()
         for (c in candidates) {
@@ -206,25 +287,26 @@ object FullText {
             if (inner != null) best = inner.key
         }
         val root: org.jsoup.nodes.Element = best ?: doc.body()
-        val blocks = mutableListOf<Pair<String, String>>()
+        // Short and boilerplate lines are collected first and dropped after the
+        // site strips: a site's promo or related-stories marker ("More from
+        // Sky News", "Join ... Sign up") must reach stripBlocks to truncate there.
+        val raw = mutableListOf<Triple<String, String, Boolean>>()
+        val boiler = Regex("outdated browser|swipe or click|sign up|subscribe to|all rights reserved|cookie", RegexOption.IGNORE_CASE)
         for (el in root.select("h1, h2, h3, p, li")) {
             val t = el.text().trim()
-            if (el.tagName() == "p" && t.length < 25) continue
-            if (el.tagName() == "li" && t.length < 20) continue
             if (t.isBlank()) continue
-            // Drop boilerplate lines that survive in scored containers.
-            if (Regex("outdated browser|swipe or click|sign up|subscribe to|all rights reserved|cookie", RegexOption.IGNORE_CASE).containsMatchIn(t)) continue
+            val noise = (el.tagName() == "p" && t.length < 25) || (el.tagName() == "li" && t.length < 20) || boiler.containsMatchIn(t)
             val tag = if (el.tagName().startsWith("h")) "h2" else "p"
-            if (blocks.lastOrNull()?.second != t) blocks += tag to t
+            if (raw.lastOrNull()?.second != t) raw += Triple(tag, t, noise)
         }
+        val keptText = stripBlocks(raw.map { it.first to it.second }, host).toSet()
+        val blocks = raw.filter { !it.third && (it.first to it.second) in keptText }.map { it.first to it.second }.toMutableList()
         // If the winning container still hid the text, fall back to every decent paragraph.
         if (blocks.sumOf { it.second.length } < 200) {
             blocks.clear()
             for (p in doc.select("p")) { val t = p.text().trim(); if (t.length >= 80) blocks += "p" to t }
         }
-        val sb = StringBuilder()
-        for ((tag, t) in blocks) sb.append("<").append(tag).append(">").append(esc(t)).append("</").append(tag).append(">")
-        return sb.toString()
+        return render(stripBlocks(blocks, host))
     }
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     // kind: "p" paragraph, "li" list item, "quote" blockquote.

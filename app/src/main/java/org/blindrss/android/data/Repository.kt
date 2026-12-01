@@ -239,7 +239,7 @@ class Repository(val ctx: Context) {
     suspend fun openUrlArticle(url: String): Pair<String, String> = withContext(Dispatchers.IO) {
         val html = fetchArticleHtml(url)
         val title = try { org.jsoup.Jsoup.parse(html).title().trim() } catch (_: Exception) { "" }
-        title.ifEmpty { url } to FullText.extract(html) }
+        title.ifEmpty { url } to FullText.extract(html, url) }
     // Unsubscribes on the server first; if that fails the feed stays, so it cannot come back on the next sync.
     suspend fun deleteFeed(f: FeedEntity) = withContext(Dispatchers.IO) {
         f.remoteId?.let { id -> buildProvider()?.removeFeed(id, f.category) }
@@ -274,6 +274,9 @@ class Repository(val ctx: Context) {
                     if (apiKey.isNotBlank()) { val apiHtml = GroupsIoApi.topicRef(t.jsonUrl)?.let { (_, topicId) ->
                         try { GroupsIoApi.messagesHtml(fetchJsonAuth(GroupsIoApi.messagesUrl(topicId), apiKey)) } catch (_: Exception) { "" } } ?: ""
                         if (FullText.plainLength(apiHtml) >= 200) return apiHtml } }
+                if (t.kind == ForumText.Kind.REDDIT) { val first = fetchJson(t.jsonUrl)
+                    val thread = ForumText.redditHtmlExpanded(first) { u -> fetchJson(u) }
+                    if (FullText.plainLength(thread) >= 200) return thread }
                 val payloads = when (t.kind) {
                     // Public HTML pages: follow Groups.io paging (a message
                     // page first resolves to its topic), cap 5 pages.
@@ -288,9 +291,19 @@ class Repository(val ctx: Context) {
                 }
                 val thread = ForumText.buildHtml(payloads, t); if (FullText.plainLength(thread) >= 200) return thread } catch (_: Exception) {}
         }
-        val html = fetchArticleHtml(a.url)
-        val extracted = FullText.extract(html)
-        if (FullText.plainLength(extracted) < 200) throw java.io.IOException("Could not extract article text from this page")
+        // A direct MP3 (or an episode with no page) has nothing to scrape, but
+        // its ID3 tag often carries the complete show notes (desktop embedded_id3_metadata).
+        val mp3 = when { Id3Notes.isMp3(a.url, null) -> a.url; a.url.isBlank() && Id3Notes.isMp3(a.mediaUrl, a.mediaType) -> a.mediaUrl; else -> null }
+        if (mp3 != null) { val ua = identity().first
+            return withContext(Dispatchers.IO) { Id3Notes.fetch(http, mp3, ua) }?.let { Id3Notes.toHtml(it) }
+                ?: throw java.io.IOException("This episode has no web page or show notes to read") }
+        // Blocked (HTTP error or bot check) or unreadable: desktop fallback chain.
+        var fetchError: Exception? = null
+        val html = try { fetchArticleHtml(a.url).also { if (FetchFallbacks.looksGated(it)) throw java.io.IOException("The site answered with a bot check") } } catch (e: Exception) { fetchError = e; null }
+        var extracted = html?.let { FullText.extract(it, a.url) } ?: ""
+        if (FullText.plainLength(extracted) < 200) { val ua = identity().first
+            withContext(Dispatchers.IO) { FetchFallbacks.recover(http, a.url, ua) }?.let { if (FullText.plainLength(it) > FullText.plainLength(extracted)) extracted = it } }
+        if (FullText.plainLength(extracted) < 200) throw fetchError ?: java.io.IOException("Could not extract article text from this page")
         return extracted
     }
     private suspend fun fetchArticleHtml(url: String): String = withContext(Dispatchers.IO) {

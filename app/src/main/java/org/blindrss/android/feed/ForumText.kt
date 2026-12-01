@@ -13,6 +13,8 @@ object ForumText {
     data class Target(val kind: Kind, val jsonUrl: String, val commentsUrl: String? = null)
 
     private const val MAX_COMMENTS = 100
+    private const val MAX_EXPANDED_COMMENTS = 10000
+    private const val MAX_FOLLOWUP_REQUESTS = 100
 
     fun targetFor(articleUrl: String, feedUrl: String): Target? {
         val u = try { java.net.URI(articleUrl.trim()) } catch (_: Exception) { return null }
@@ -20,7 +22,7 @@ object ForumText {
         val path = u.path ?: ""
         if (host == "reddit.com" || host.endsWith(".reddit.com")) {
             val m = Regex("^/r/([\\w]+)/comments/([\\w]+)").find(path) ?: return null
-            return Target(Kind.REDDIT, "https://www.reddit.com/r/${m.groupValues[1]}/comments/${m.groupValues[2]}.json?raw_json=1")
+            return Target(Kind.REDDIT, "https://www.reddit.com/r/${m.groupValues[1]}/comments/${m.groupValues[2]}.json?raw_json=1&limit=500")
         }
         if (GoogleGroups.isThreadUrl(articleUrl)) return Target(Kind.GOOGLE_GROUPS, articleUrl)
         if (GroupsIo.isThreadUrl(articleUrl)) return Target(Kind.GROUPS_IO, articleUrl)
@@ -66,6 +68,114 @@ object ForumText {
                 out += Comment(d.optString("author").ifBlank { "Unknown" }, body, d.optInt("depth", 0))
             d.optJSONObject("replies")?.let { redditComments(it, out) }
         }
+    }
+    private fun redditPostHtml(post: JSONObject, sb: StringBuilder) {
+        val selftext = post.optString("selftext").trim()
+        if (selftext.isNotEmpty()) sb.append("<h2>Post</h2>").append(paras(selftext))
+        val linkUrl = post.optString("url").trim()
+        if (selftext.isEmpty() && linkUrl.isNotEmpty() && !linkUrl.contains("reddit.com")) sb.append("<p>Link post: ").append(esc(linkUrl)).append("</p>")
+    }
+    private fun commentsHtml(comments: List<Comment>, sb: StringBuilder) {
+        if (comments.isEmpty()) return
+        sb.append("<h2>Comments</h2>")
+        for (c in comments) {
+            val who = if (c.depth > 0) "Reply by ${c.author}" else c.author
+            sb.append("<p>").append(esc(who)).append(": ").append(esc(c.body.replace(Regex("\\s+"), " "))).append("</p>")
+        }
+    }
+    // Whole-thread Reddit: the first listing drops most of a big thread into
+    // "more" stubs. Expand them through morechildren (batches of 100) and
+    // "continue this thread" links, caps 100 follow-up requests / 10000
+    // comments. Deleted/removed placeholders stay visible here. Pure apart
+    // from the caller's fetch lambda, so tests can drive it offline.
+    suspend fun redditHtmlExpanded(firstJson: String, fetch: suspend (String) -> String): String {
+        val arr = try { JSONArray(firstJson) } catch (_: Exception) { return "" }
+        if (arr.length() < 1) return ""
+        val post = arr.optJSONObject(0)?.optJSONObject("data")?.optJSONArray("children")?.optJSONObject(0)?.optJSONObject("data") ?: return ""
+        val postId = post.optString("id").ifBlank { Regex("/comments/([\\w]+)").find(post.optString("permalink"))?.groupValues?.get(1) ?: "" }
+        val sub = post.optString("subreddit").ifBlank { Regex("^/r/([\\w]+)").find(post.optString("permalink"))?.groupValues?.get(1) ?: "" }
+        if (postId.isBlank()) return redditHtml(firstJson)
+        val rootFull = "t3_$postId"
+        data class Node(val id: String, val parentFull: String, val author: String, val body: String)
+        val nodes = LinkedHashMap<String, Node>(); val kids = HashMap<String, MutableList<String>>(); val orphans = mutableListOf<String>()
+        val seen = HashSet<String>(); val pending = mutableListOf<String>(); val pendingSet = HashSet<String>()
+        val contQueue = mutableListOf<String>(); val contSeen = HashSet<String>()
+        fun queueMore(d: JSONObject) {
+            val childIds = d.optJSONArray("children")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+            if (d.optString("id") == "_" || "_" in childIds) {
+                val parent = d.optString("parent_id").removePrefix("t1_")
+                if (parent.isNotBlank() && parent != postId && contSeen.add(parent)) contQueue += parent
+                return
+            }
+            for (cid in childIds) if (cid.isNotBlank() && cid !in seen && pendingSet.add(cid)) pending += cid
+        }
+        fun addNested(id: String, parentFull: String, d: JSONObject) {
+            if (!seen.add(id)) return
+            val body = d.optString("body").trim(); if (body.isEmpty()) return
+            nodes[id] = Node(id, parentFull, d.optString("author").ifBlank { "Unknown" }, body)
+            kids.getOrPut(parentFull) { mutableListOf() } += id
+        }
+        fun visitNested(children: JSONArray, contextFull: String) {
+            for (i in 0 until children.length()) {
+                if (nodes.size >= MAX_EXPANDED_COMMENTS) return
+                val child = children.optJSONObject(i) ?: continue
+                val d = child.optJSONObject("data") ?: continue
+                when (child.optString("kind")) {
+                    "more" -> queueMore(d)
+                    "t1" -> { val id = d.optString("id"); if (id.isBlank()) continue
+                        addNested(id, d.optString("parent_id").ifBlank { contextFull }, d)
+                        d.optJSONObject("replies")?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, "t1_$id") } }
+                }
+            }
+        }
+        // morechildren answers are flat: collect the batch first, register
+        // every node, then attach in arrival order under each parent_id.
+        fun collectFlat(things: JSONArray, flat: MutableList<Node>, contextFull: String) {
+            for (i in 0 until things.length()) {
+                val thing = things.optJSONObject(i) ?: continue
+                val d = thing.optJSONObject("data") ?: continue
+                when (thing.optString("kind")) {
+                    "more" -> queueMore(d)
+                    "t1" -> { val id = d.optString("id"); if (id.isBlank() || id in seen) continue
+                        val body = d.optString("body").trim(); if (body.isEmpty()) continue
+                        seen += id; flat += Node(id, d.optString("parent_id").ifBlank { contextFull }, d.optString("author").ifBlank { "Unknown" }, body)
+                        d.optJSONObject("replies")?.optJSONObject("data")?.optJSONArray("children")?.let { collectFlat(it, flat, "t1_$id") } }
+                }
+            }
+        }
+        if (arr.length() > 1) arr.optJSONObject(1)?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, rootFull) }
+        var requests = 0
+        while (requests < MAX_FOLLOWUP_REQUESTS && nodes.size < MAX_EXPANDED_COMMENTS) {
+            if (pending.isNotEmpty()) {
+                val batch = pending.take(100).filter { it !in seen }; repeat(minOf(100, pending.size)) { pending.removeAt(0) }; batch.forEach { pendingSet.remove(it) }
+                if (batch.isEmpty()) continue
+                requests++
+                val url = "https://www.reddit.com/api/morechildren.json?api_type=json&link_id=$rootFull&children=${batch.joinToString(",")}&limit_children=false&sort=confidence&raw_json=1"
+                val resp = try { fetch(url) } catch (_: Exception) { break }
+                val things = try { val o = JSONObject(resp); o.optJSONObject("data")?.optJSONArray("things") ?: o.optJSONObject("json")?.optJSONObject("data")?.optJSONArray("things") } catch (_: Exception) { null } ?: continue
+                val flat = mutableListOf<Node>(); collectFlat(things, flat, rootFull)
+                for (n in flat) nodes[n.id] = n
+                for (n in flat) { if (n.parentFull == rootFull || n.parentFull.removePrefix("t1_") in nodes) kids.getOrPut(n.parentFull) { mutableListOf() } += n.id else orphans += n.id }
+            } else if (contQueue.isNotEmpty()) {
+                val cid = contQueue.removeAt(0); requests++
+                val url = "https://www.reddit.com/r/$sub/comments/$postId/_/$cid.json?raw_json=1&limit=500&depth=10&sort=confidence"
+                val resp = try { fetch(url) } catch (_: Exception) { break }
+                val thread = try { JSONArray(resp) } catch (_: Exception) { null }
+                if (thread != null && thread.length() > 1) thread.optJSONObject(1)?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, rootFull) }
+            } else break
+        }
+        val comments = mutableListOf<Comment>(); val rendered = HashSet<String>()
+        fun render(parentFull: String, depth: Int) {
+            for (id in kids[parentFull] ?: emptyList()) {
+                if (comments.size >= MAX_EXPANDED_COMMENTS || !rendered.add(id)) continue
+                val n = nodes[id] ?: continue
+                comments += Comment(n.author, n.body, depth); render("t1_$id", depth + 1)
+            }
+        }
+        render(rootFull, 0)
+        for (id in orphans) { if (comments.size >= MAX_EXPANDED_COMMENTS) break
+            if (rendered.add(id)) { val n = nodes[id] ?: continue; comments += Comment(n.author, n.body, 0); render("t1_$id", 1) } }
+        val sb = StringBuilder(); redditPostHtml(post, sb); commentsHtml(comments, sb); return sb.toString()
     }
     fun redditHtml(json: String): String {
         val arr = try { JSONArray(json) } catch (_: Exception) { return "" }

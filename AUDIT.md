@@ -169,3 +169,15 @@ Verified against each app's code/AUDIT this round. "Yes" = shipped.
 ## v0.13.0 summary
 
 Schema v4 (feed description/siteTitle, filter-rule stop flag; explicit Migration(3,4)). Ports: Takeout import, filter pipeline + stop, category rename/delete, age retention + delete behaviour + confirm, reader toggles, search scope, restore-last-view, open by URL, feed description + Reset Title, 9 new directory sources + Google/Bing News feeds, Wayback archive recovery, Groups.io API key, Google Groups WebView sign-in + cookies.txt import, YouTube account (SmartTube-style device-code) + YouTube home, Chromecast (default receiver), keyboard shortcuts, 129 more strings extracted with the committed gen_locales.py pipeline across 15 locales. TalkBack: per-feed refresh stays off Home; all new controls are labelled native controls; dialogs are standard AlertDialogs.
+
+## v0.16.0 parity pass (against desktop v2.8.1, 2026-11-30)
+
+Python commits since desktop v2.5.8 audited against Android, iOS and Rust. Rust already carried everything below; Android and iOS gained:
+
+| Desktop feature | Android | iOS |
+|---|---|---|
+| Site rules: Sky related-stories widgets (inline + trailing), 9to5Mac/Google/Toys and Post Millennial promo tails, Rebel News profile box, The Register story pick, CSS-only quiz removal | Done (`FullText.extract(html, url)`, SiteRulesTest) | Done 0.1.25 |
+| Reddit whole thread: limit=500, morechildren batches of 100, continue-thread routes, caps 100 requests / 10000 comments | Done (`ForumText.redditHtmlExpanded`) | Not ported: Reddit answers 403 to anonymous .json (checked 2026-11-30); iOS has no cookie import |
+| Fetch fallbacks for blocked pages: Sky translate proxy, Jina, Smry, Wayback (gate re-check on each) | Done (`feed/Fallbacks.kt` FetchFallbacks) | Done 0.1.25 |
+| Show notes from a direct MP3's ID3 tag (USLT/COMM/TXXX, 1 MB cap) | Done (`Id3Notes`) | Done 0.1.25 |
+| Jump to time, fixed 60 s seek, seek step | Already present | Already present |
