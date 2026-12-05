@@ -233,7 +233,17 @@ class MinifluxProvider(private val server: String, private val apiKey: String, p
         return JSONObject(jsonPost("$root/v1/categories", auth(), JSONObject().put("title", title).toString())).getLong("id")
     }
     override suspend fun addFeed(url: String, category: String): RemoteFeed? {
-        val r = JSONObject(jsonPost("$root/v1/feeds", auth(), JSONObject().put("feed_url", url).put("category_id", categoryId(category)).toString()))
+        val r = try {
+            JSONObject(jsonPost("$root/v1/feeds", auth(), JSONObject().put("feed_url", url).put("category_id", categoryId(category)).toString()))
+        } catch (e: IOException) {
+            // Miniflux answers HTTP 400 when the feed already exists on the
+            // server (Python's add_feed treats that as success): return the
+            // existing subscription instead of failing the subscribe.
+            if (e.message?.startsWith("HTTP 400") == true) {
+                fetchFeeds().firstOrNull { it.url == url }?.let { return it }
+            }
+            throw e
+        }
         return RemoteFeed(r.getLong("feed_id").toString(), url, url, category)
     }
     override suspend fun removeFeed(remoteId: String, category: String) { req("$root/v1/feeds/$remoteId", auth(), "DELETE") }

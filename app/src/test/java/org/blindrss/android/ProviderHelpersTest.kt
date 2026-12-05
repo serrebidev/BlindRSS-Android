@@ -72,6 +72,44 @@ class ProviderHelpersTest {
         assertEquals("One.", parts[0]); assertTrue(parts.all { it.length <= 100 }); assertEquals("Four.", parts.last())
         assertEquals("x".repeat(250) + ".", parts.filter { it.startsWith("x") }.joinToString(""))
     }
+    // Miniflux answers HTTP 400 for an already-subscribed URL; subscribing
+    // again must return the existing feed (Python's add_feed contract), not fail.
+    @Test fun minifluxAddFeedDuplicateReturnsExisting() {
+        val server = java.net.ServerSocket(0)
+        val postBodies = mutableListOf<String>()
+        val thread = Thread {
+            try {
+                repeat(3) {
+                    server.accept().use { sock ->
+                        val input = sock.getInputStream().bufferedReader()
+                        val firstLine = input.readLine() ?: ""
+                        var length = 0
+                        while (true) { val line = input.readLine() ?: break; if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) length = line.substringAfter(':').trim().toInt() }
+                        val buf = CharArray(length); var read = 0
+                        while (read < length) { val n = input.read(buf, read, length - read); if (n < 0) break; read += n }
+                        val body = String(buf, 0, read)
+                        val (code, out) = when {
+                            firstLine.startsWith("GET /v1/categories") -> 200 to """[{"id":5,"title":"Blind"}]"""
+                            firstLine.startsWith("POST /v1/feeds") -> { synchronized(postBodies) { postBodies += body }; 400 to """{"error_message":"This feed already exists."}""" }
+                            firstLine.startsWith("GET /v1/feeds") -> 200 to """[{"id":3724,"title":"Good Vibes","feed_url":"https://anchor.fm/s/11ae68f00/podcast/rss","category":{"title":"Blind"}}]"""
+                            else -> 404 to "{}"
+                        }
+                        sock.getOutputStream().write("HTTP/1.1 $code x\r\nContent-Type: application/json\r\nContent-Length: ${out.toByteArray().size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        sock.getOutputStream().write(out.toByteArray())
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        thread.isDaemon = true; thread.start()
+        try {
+            val provider = MinifluxProvider("http://127.0.0.1:${server.localPort}", "token")
+            val feed = kotlinx.coroutines.runBlocking { provider.addFeed("https://anchor.fm/s/11ae68f00/podcast/rss", "Blind") }
+            assertEquals("3724", feed?.remoteId)
+            assertEquals("Good Vibes", feed?.title)
+            assertTrue(postBodies.single().contains("\"category_id\":5"))
+        } finally { server.close() }
+    }
     @Test fun decodeUsesXmlDeclaredCharset() {
         val bytes = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss>caf\u00e9</rss>".toByteArray(Charsets.ISO_8859_1)
         assertTrue(org.blindrss.android.data.Repository.decode(bytes, null).contains("caf\u00e9"))
