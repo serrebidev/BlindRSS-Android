@@ -79,11 +79,20 @@ class Repository(val ctx: Context) {
         return if (items.isEmpty()) null else VideoSearch.flatTitle(json).ifEmpty { url } to items
     }
     // With a provider signed in, the feed is subscribed on the server; Fever (no subscribe API) stays local.
-    suspend fun addFeed(urlInput: String, category: String = "Uncategorized", syncAfter: Boolean = true): FeedEntity = withContext(Dispatchers.IO) {
+    suspend fun addFeed(urlInput: String, categoryInput: String = "Uncategorized", syncAfter: Boolean = true): FeedEntity = withContext(Dispatchers.IO) {
+        val category = categoryInput.trim().ifEmpty { "Uncategorized" }
         val url = resolveFeedUrl(urlInput)
-        feeds.byUrl(url)?.let { return@withContext it }
+        feeds.byUrl(url)?.let { existing ->
+            if (syncAfter && category != "Uncategorized" && !existing.category.equals(category, ignoreCase = true)) {
+                updateFeed(existing, existing.title, category, existing.url)
+                return@withContext feeds.byId(existing.id) ?: throw java.io.IOException("This feed no longer exists")
+            }
+            return@withContext existing
+        }
         val listing = MediaSites.listingKind(url) != null
-        if (!listing) buildProvider()?.let { p -> p.addFeed(url, category)?.let { rf ->
+        if (!listing) buildProvider()?.let { p ->
+            val remote = if (p is MinifluxProvider) p.createOrFindFeed(url, category, moveExisting = syncAfter) else p.addFeed(url, category)
+            remote?.let { rf ->
             if (syncAfter) syncWith(p) else feeds.insert(FeedEntity(url = rf.url.ifEmpty { url }, title = rf.title.ifEmpty { url }, category = rf.category, remoteId = rf.remoteId))
             (feeds.byRemoteId(rf.remoteId) ?: feeds.byUrl(url))?.let { return@withContext it } } }
         val parsed = if (listing) fetchListingFeed(url) else FeedParser.parse(fetchText(url), url)

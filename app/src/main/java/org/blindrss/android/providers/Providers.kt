@@ -233,14 +233,24 @@ class MinifluxProvider(private val server: String, private val apiKey: String, p
         return JSONObject(jsonPost("$root/v1/categories", auth(), JSONObject().put("title", title).toString())).getLong("id")
     }
     override suspend fun addFeed(url: String, category: String): RemoteFeed? {
+        return createOrFindFeed(url, category, moveExisting = true)
+    }
+    internal suspend fun createOrFindFeed(url: String, category: String, moveExisting: Boolean): RemoteFeed {
+        val targetCategoryId = categoryId(category)
         val r = try {
-            JSONObject(jsonPost("$root/v1/feeds", auth(), JSONObject().put("feed_url", url).put("category_id", categoryId(category)).toString()))
+            JSONObject(jsonPost("$root/v1/feeds", auth(), JSONObject().put("feed_url", url).put("category_id", targetCategoryId).toString()))
         } catch (e: IOException) {
             // Miniflux answers HTTP 400 when the feed already exists on the
             // server (Python's add_feed treats that as success): return the
             // existing subscription instead of failing the subscribe.
             if (e.message?.startsWith("HTTP 400") == true) {
-                fetchFeeds().firstOrNull { it.url == url }?.let { return it }
+                fetchFeeds().firstOrNull { it.url == url }?.let { existing ->
+                    if (moveExisting && category != "Uncategorized" && !existing.category.equals(category, ignoreCase = true)) {
+                        putFeed(existing.remoteId, JSONObject().put("category_id", targetCategoryId))
+                        return existing.copy(category = category)
+                    }
+                    return existing
+                }
             }
             throw e
         }
@@ -249,7 +259,10 @@ class MinifluxProvider(private val server: String, private val apiKey: String, p
     override suspend fun removeFeed(remoteId: String, category: String) { req("$root/v1/feeds/$remoteId", auth(), "DELETE") }
     override suspend fun updateFeed(remoteId: String, oldTitle: String, title: String, oldCategory: String, category: String) {
         val body = JSONObject(); if (title != oldTitle) body.put("title", title); if (category != oldCategory) body.put("category_id", categoryId(category))
-        if (body.length() > 0) req("$root/v1/feeds/$remoteId", auth(), "PUT", body.toString().toRequestBody("application/json".toMediaType()))
+        if (body.length() > 0) putFeed(remoteId, body)
+    }
+    private fun putFeed(remoteId: String, body: JSONObject) {
+        req("$root/v1/feeds/$remoteId", auth(), "PUT", body.toString().toRequestBody("application/json".toMediaType()))
     }
     override suspend fun markFeedRead(remoteId: String) { req("$root/v1/feeds/$remoteId/mark-all-as-read", auth(), "PUT") }
     override suspend fun markAllRead() { val me = JSONObject(req("$root/v1/me", auth())); req("$root/v1/users/${me.getLong("id")}/mark-all-as-read", auth(), "PUT") }

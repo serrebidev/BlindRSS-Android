@@ -74,12 +74,12 @@ class ProviderHelpersTest {
     }
     // Miniflux answers HTTP 400 for an already-subscribed URL; subscribing
     // again must return the existing feed (Python's add_feed contract), not fail.
-    @Test fun minifluxAddFeedDuplicateReturnsExisting() {
+    @Test fun minifluxAddFeedDuplicateMovesExisting() {
         val server = java.net.ServerSocket(0)
         val postBodies = mutableListOf<String>()
         val thread = Thread {
             try {
-                repeat(3) {
+                repeat(4) {
                     server.accept().use { sock ->
                         val input = sock.getInputStream().bufferedReader()
                         val firstLine = input.readLine() ?: ""
@@ -90,9 +90,10 @@ class ProviderHelpersTest {
                         while (read < length) { val n = input.read(buf, read, length - read); if (n < 0) break; read += n }
                         val body = String(buf, 0, read)
                         val (code, out) = when {
-                            firstLine.startsWith("GET /v1/categories") -> 200 to """[{"id":5,"title":"Blind"}]"""
+                            firstLine.startsWith("GET /v1/categories") -> 200 to """[{"id":5,"title":"Podcasts"}]"""
                             firstLine.startsWith("POST /v1/feeds") -> { synchronized(postBodies) { postBodies += body }; 400 to """{"error_message":"This feed already exists."}""" }
-                            firstLine.startsWith("GET /v1/feeds") -> 200 to """[{"id":3724,"title":"Good Vibes","feed_url":"https://anchor.fm/s/11ae68f00/podcast/rss","category":{"title":"Blind"}}]"""
+                            firstLine.startsWith("GET /v1/feeds") -> 200 to """[{"id":3724,"title":"Good Vibes","feed_url":"https://anchor.fm/s/11ae68f00/podcast/rss","category":{"title":"Old"}}]"""
+                            firstLine.startsWith("PUT /v1/feeds/3724 ") -> { synchronized(postBodies) { postBodies += body }; 200 to "{}" }
                             else -> 404 to "{}"
                         }
                         sock.getOutputStream().write("HTTP/1.1 $code x\r\nContent-Type: application/json\r\nContent-Length: ${out.toByteArray().size}\r\nConnection: close\r\n\r\n".toByteArray())
@@ -104,10 +105,11 @@ class ProviderHelpersTest {
         thread.isDaemon = true; thread.start()
         try {
             val provider = MinifluxProvider("http://127.0.0.1:${server.localPort}", "token")
-            val feed = kotlinx.coroutines.runBlocking { provider.addFeed("https://anchor.fm/s/11ae68f00/podcast/rss", "Blind") }
+            val feed = kotlinx.coroutines.runBlocking { provider.addFeed("https://anchor.fm/s/11ae68f00/podcast/rss", "Podcasts") }
             assertEquals("3724", feed?.remoteId)
             assertEquals("Good Vibes", feed?.title)
-            assertTrue(postBodies.single().contains("\"category_id\":5"))
+            assertEquals("Podcasts", feed?.category)
+            assertEquals(listOf(true, true), postBodies.map { it.contains("\"category_id\":5") })
         } finally { server.close() }
     }
     @Test fun decodeUsesXmlDeclaredCharset() {
