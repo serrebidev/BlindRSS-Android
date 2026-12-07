@@ -75,8 +75,8 @@ object FetchFallbacks {
         }
         fun ok(html: String) = html.takeIf { FullText.plainLength(it) >= 200 }
         body(skyTranslateUrl(url))?.let { h -> ok(FullText.extract(h, url))?.let { return it } }
-        body(jinaUrl(url), "text/plain, text/markdown, */*;q=0.8")?.let { m -> ok(plainToHtml(jinaText(m)))?.let { return it } }
-        body(smryUrl(url), "text/event-stream, application/json;q=0.9, */*;q=0.8")?.let { s -> smryText(s)?.let { return plainToHtml(it) } }
+        body(jinaUrl(url), "text/plain, text/markdown, */*;q=0.8")?.let { m -> ok(plainToHtml(FullText.stripAndroidAuthorityPromoText(jinaText(m), url)))?.let { return it } }
+        body(smryUrl(url), "text/event-stream, application/json;q=0.9, */*;q=0.8")?.let { s -> smryText(s)?.let { return plainToHtml(FullText.stripAndroidAuthorityPromoText(it, url)) } }
         body(waybackLookupUrl(url), "application/json")?.let { lookup ->
             for (snap in waybackSnapshots(lookup)) body(snap)?.let { h -> ok(FullText.extract(h, url))?.let { return it } } }
         return null

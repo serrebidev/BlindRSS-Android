@@ -183,6 +183,42 @@ object FullText {
     // question names is a quiz, not article text. Group by immediate parent;
     // a parent holding 3+ distinct names goes, unless it is (or wraps) the
     // article body itself. Fewer than 3 distinct names page-wide: a poll, keep.
+
+    // Android Authority preferred-source promo (BlindRSS-Rust v0.1.138
+    // c98d6cc is the reference; cross-edition tracking issue #60). The promo
+    // is ordinary prose and a list item with generated classes and a link
+    // split across several inline elements, so the exact wording is the
+    // only stable signal. Matching is exact after whitespace normalization.
+    fun isAndroidAuthorityPromo(text: String): Boolean {
+        val t = text.replace('\u00A0', ' ').split(Regex("\\s+")).joinToString(" ").trim()
+            .replace(" ?", "?")
+        return t == "Don\u2019t want to miss the best from Android Authority?" ||
+            t == "Don't want to miss the best from Android Authority?" ||
+            t == "Set us as a preferred source in Google Search to support us and make sure you never miss our latest exclusive reports, expert analysis, and much more."
+    }
+
+    // Remove the promo heading/body elements from a parsed page. Only short
+    // p/li/heading blocks whose whole text is the promo go, and never a
+    // block holding media or a table (the promo container also wraps a real
+    // chart image, which must survive).
+    fun stripAndroidAuthorityPromo(doc: org.jsoup.nodes.Document) {
+        val html = doc.html()
+        if (!html.contains("want to miss the best from") || !html.contains("Set us as a")) return
+        val doomed = doc.select("p, li, h1, h2, h3, h4, h5, h6").filter { el ->
+            el.html().length <= 1600 &&
+                el.select("img, iframe, video, audio, table").isEmpty() &&
+                isAndroidAuthorityPromo(el.text())
+        }
+        doomed.forEach { it.remove() }
+    }
+
+    // Drop promo lines from plain text (reader-proxy fallbacks); host-scoped.
+    fun stripAndroidAuthorityPromoText(text: String, url: String): String {
+        if (!hostIs(hostOf(url), "androidauthority.com")) return text
+        return text.lines().filterNot { isAndroidAuthorityPromo(it.trimStart(' ', '\t', '*', '-', '\u2022')) }
+            .joinToString("\n")
+    }
+
     private fun stripQuizzes(doc: org.jsoup.nodes.Document) {
         val radios = doc.select("input").filter { it.attr("type").equals("radio", true) && it.attr("name").isNotBlank() }
         if (radios.map { it.attr("name") }.distinct().size < 3) return
@@ -258,6 +294,7 @@ object FullText {
         val host = hostOf(url)
         val doc = org.jsoup.Jsoup.parse(html)
         stripQuizzes(doc)
+        stripAndroidAuthorityPromo(doc)
         if (hostIs(host, "rebelnews.com")) doc.select("section.posts-profile").remove()
         if (hostIs(host, "thepostmillennial.com")) doc.select("section.contributions-container").remove()
         doc.select("script, style, nav, header, footer, aside, form, iframe, noscript, button, select, textarea").remove()
@@ -328,6 +365,7 @@ object FullText {
                 if (el.select(sel).size > 1) continue
                 val kind = when (el.tagName()) { "li" -> "li"; "blockquote" -> "quote"; else -> "p" }
                 var t = styledText(el, p)
+                if (isAndroidAuthorityPromo(t)) continue
                 if (p.imageAlt) for (img in el.select("img")) { val alt = img.attr("alt").trim(); if (alt.length >= 2) out += Block(false, "Image: $alt") }
                 if (t.length < 2) continue
                 if (kind == "li" && p.bullets) t = "• $t"
@@ -385,7 +423,7 @@ object FullText {
                 }
             }
         }
-        return out
+        return out.filterNot { isAndroidAuthorityPromo(it.text) }
     }
     fun plainLength(html: String) = toPlain(html).length
     fun strip(s: String) = try { org.jsoup.Jsoup.clean(s, "", org.jsoup.safety.Safelist.none()) } catch (_: Exception) { s.replace(Regex("<[^>]+>"), " ") }
