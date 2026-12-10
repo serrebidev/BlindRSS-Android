@@ -182,7 +182,7 @@ class Repository(val ctx: Context) {
         // link-only synced filter (which drops shared-link podcasts) is skipped.
         val deleted = misc.deletedIds().toHashSet(); val synced = if (recovered) emptySet() else articles.syncedUrls(feed.id).filter { it.isNotEmpty() }.toHashSet()
         val entities = parsed.filter { p -> FeedParser.stableId(feed.url, p.guid) !in deleted && p.url !in synced }.mapNotNull { p ->
-            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules)?.let { a ->
+            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules, feed.title)?.let { a ->
                 // Quiet insertion: years of history must not alert as brand-new
                 // episodes. Filter rules still ran first, delete rules included.
                 if (!recovered) a else ArchiveRecovery.markRecovered(a) } }
@@ -193,23 +193,9 @@ class Repository(val ctx: Context) {
     // Filter rules run on every arriving article, from feeds and providers alike; null means "delete".
     // A rule's action may be an ordered comma-separated pipeline (desktop
     // semantics); a rule with stop set ends processing after it applies.
-    private fun applyRules(start: ArticleEntity, rules: List<FilterRuleEntity>): ArticleEntity? {
-        var a = start
-        for (r in rules) { if (!ruleMatches(r, a)) continue
-            for (act in r.action.split(",").map { it.trim() }.filter { it.isNotEmpty() }) { when (act) {
-                "mark_read" -> a = a.copy(isRead = true); "mark_favorite" -> a = a.copy(isFavorite = true); "delete" -> return null
-                "move" -> a = a.copy(folder = r.target?.takeIf { it.isNotBlank() })
-                "label" -> r.target?.takeIf { it.isNotBlank() }?.let { t -> a = a.copy(labels = (a.labels.split(",") + t).map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")) }
-                "skip_notification" -> a = a.copy(labels = (a.labels.split(",") + "__no_notify").filter { it.isNotBlank() }.distinct().joinToString(","))
-            } }
-            if (r.stop) break
-        }
-        return a
-    }
-    fun ruleMatches(r: FilterRuleEntity, a: ArticleEntity): Boolean {
-        val fieldVal = when (r.field) { "title" -> a.title; "content" -> a.content; "author" -> a.author; "url" -> a.url; else -> a.title }
-        return when (r.op) { "contains" -> fieldVal.contains(r.value, true); "not_contains" -> !fieldVal.contains(r.value, true); "equals" -> fieldVal.equals(r.value, true); "starts_with" -> fieldVal.startsWith(r.value, true); else -> fieldVal.contains(r.value, true) }
-    }
+    private fun applyRules(start: ArticleEntity, rules: List<FilterRuleEntity>, feedTitle: String? = null): ArticleEntity? =
+        RuleEngine.apply(start, rules, feedTitle)
+    fun ruleMatches(r: FilterRuleEntity, a: ArticleEntity): Boolean = RuleEngine.matches(r, a)
     // Delete behaviour setting: TOMBSTONE keeps a restorable copy in Deleted
     // Articles (default); PERMANENT keeps only a blank-title id marker in the
     // tombstone table — invisible in Deleted Articles (its query skips blank
@@ -527,7 +513,7 @@ class Repository(val ctx: Context) {
                 is ArchiveRecovery.SyncMatch.Skip -> { adopted += match.id; continue }
                 ArchiveRecovery.SyncMatch.Insert -> {}
             }
-            val a = applyRules(ArticleEntity(id, feed.id, ra.title, ra.url, ra.content, "", ra.date, ra.author, ra.isRead, ra.isFavorite, ra.mediaUrl, remoteId = ra.remoteId), rules) ?: continue
+            val a = applyRules(ArticleEntity(id, feed.id, ra.title, ra.url, ra.content, "", ra.date, ra.author, ra.isRead, ra.isFavorite, ra.mediaUrl, remoteId = ra.remoteId), rules, feed.title) ?: continue
             if (articles.insertAll(listOf(a)).firstOrNull() != -1L) { added++; if (feed.muted || "__no_notify" in a.labels.split(",")) quiet++ }
         }
         // Items read elsewhere drop out of the server's unread list; mirror that here.
@@ -600,7 +586,7 @@ class Repository(val ctx: Context) {
                         db.execSQL("ALTER TABLE feeds ADD COLUMN siteTitle TEXT NOT NULL DEFAULT ''")
                         db.execSQL("ALTER TABLE filter_rules ADD COLUMN stop INTEGER NOT NULL DEFAULT 0")
                     }
-                }).fallbackToDestructiveMigration().build(),
+                }, MIGRATION_4_5).fallbackToDestructiveMigration().build(),
             OkHttpClient.Builder().cache(Cache(java.io.File(ctx.applicationContext.cacheDir, "http"), 50L * 1024 * 1024))
                 .addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.archiveCredentialStripper).build()).also { instance = it } }
     }

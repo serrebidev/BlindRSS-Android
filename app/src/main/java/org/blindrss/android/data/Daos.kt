@@ -66,7 +66,9 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("UPDATE articles SET content = :content, labels = :labels WHERE id = :id") suspend fun setContent(id: String, content: String, labels: String)
     @Query("SELECT COUNT(*) FROM articles WHERE isRead = 0") fun unreadCount(): Flow<Int>
     @Query("SELECT COUNT(*) FROM articles WHERE feedId = :feedId") suspend fun countByFeed(feedId: Long): Int
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE CASE :field WHEN 'content' THEN content WHEN 'author' THEN author ELSE title END LIKE '%' || :value || '%' ORDER BY date DESC") fun smartMatch(field: String, value: String): Flow<List<ArticleEntity>>
+    // Full rows (content included) for Smart Folder evaluation in Kotlin on
+    // selection only; list screens keep using the content-free LIST_COLUMNS.
+    @Query("SELECT * FROM articles ORDER BY date DESC") suspend fun allFull(): List<ArticleEntity>
     @Query("SELECT * FROM articles WHERE feedId = :feedId") suspend fun byFeed(feedId: Long): List<ArticleEntity>
     @Query("UPDATE articles SET id = :to WHERE id = :from") suspend fun rekey(from: String, to: String)
 }
@@ -83,13 +85,19 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("UPDATE downloads SET articleId = :to WHERE articleId = :from") suspend fun rekeyDownload(from: String, to: String)
     @Query("UPDATE playback_state SET articleId = :to WHERE articleId = :from") suspend fun rekeyPlayback(from: String, to: String)
     @Query("UPDATE chapters SET articleId = :to WHERE articleId = :from") suspend fun rekeyChapters(from: String, to: String)
-    @Query("SELECT * FROM smart_folders ORDER BY name") fun observeSmart(): Flow<List<SmartFolderEntity>>
+    @Query("SELECT * FROM smart_folders ORDER BY position, id") fun observeSmart(): Flow<List<SmartFolderEntity>>
     @Insert suspend fun insertSmart(s: SmartFolderEntity)
+    @Update suspend fun updateSmart(s: SmartFolderEntity)
     @Delete suspend fun deleteSmart(s: SmartFolderEntity)
-    @Query("SELECT * FROM filter_rules ORDER BY name") fun observeRules(): Flow<List<FilterRuleEntity>>
-    @Query("SELECT * FROM filter_rules WHERE enabled = 1") suspend fun enabledRules(): List<FilterRuleEntity>
+    @Query("UPDATE smart_folders SET position = :position WHERE id = :id") suspend fun setSmartPosition(id: Long, position: Int)
+    // Displayed order is position order, and enabledRules() applies rules in
+    // that same order, so what the screen shows is what runs.
+    @Query("SELECT * FROM filter_rules ORDER BY position, id") fun observeRules(): Flow<List<FilterRuleEntity>>
+    @Query("SELECT * FROM filter_rules WHERE enabled = 1 ORDER BY position, id") suspend fun enabledRules(): List<FilterRuleEntity>
     @Insert suspend fun insertRule(r: FilterRuleEntity)
+    @Update suspend fun updateRule(r: FilterRuleEntity)
     @Delete suspend fun deleteRule(r: FilterRuleEntity)
+    @Query("UPDATE filter_rules SET position = :position WHERE id = :id") suspend fun setRulePosition(id: Long, position: Int)
     @Query("SELECT * FROM chapters WHERE articleId = :id ORDER BY startMs") suspend fun chapters(id: String): List<ChapterEntity>
     @Query("DELETE FROM chapters WHERE articleId = :id") suspend fun deleteChapters(id: String)
     @Insert suspend fun insertChapters(c: List<ChapterEntity>)
@@ -103,7 +111,7 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("SELECT articles.* FROM articles INNER JOIN downloads ON downloads.articleId = articles.id ORDER BY downloads.downloadedAt DESC") fun observeDownloaded(): Flow<List<ArticleEntity>>
     @Query("SELECT articleId FROM downloads") fun observeDownloadIds(): Flow<List<String>>
 }
-@Database(entities = [FeedEntity::class, ArticleEntity::class, ChapterEntity::class, DeletedArticleEntity::class, CategoryEntity::class, SmartFolderEntity::class, FilterRuleEntity::class, DownloadEntity::class, PlaybackStateEntity::class], version = 4, exportSchema = false)
+@Database(entities = [FeedEntity::class, ArticleEntity::class, ChapterEntity::class, DeletedArticleEntity::class, CategoryEntity::class, SmartFolderEntity::class, FilterRuleEntity::class, DownloadEntity::class, PlaybackStateEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun feedDao(): FeedDao
     abstract fun articleDao(): ArticleDao
