@@ -211,7 +211,11 @@ object FullText {
         }
     }
     private val boilerRe = Regex("outdated browser|swipe or click|sign up|subscribe to|all rights reserved|cookie", RegexOption.IGNORE_CASE)
-    private val structuralTags = setOf("h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "table", "blockquote", "pre", "dl")
+    // li/menu/figure/figcaption: a whole ul/ol/menu/figure is taken before
+    // the walk can descend into it, so an li reached here is always an
+    // orphan (parent is not ul/ol/menu) and a figcaption reached here is
+    // outside any figure candidate. Both used to lose their text.
+    private val structuralTags = setOf("h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "menu", "li", "table", "blockquote", "pre", "dl", "figure", "figcaption")
     private data class Cand(val el: org.jsoup.nodes.Element, val tag: String, val text: String, val noise: Boolean)
     // Top-level structural candidates in document order: a structural element
     // is taken whole (never descended into, so a nested list, table or quote
@@ -231,6 +235,14 @@ object FullText {
                         if (txt.isNotEmpty()) {
                             val noise = when {
                                 t == "p" -> txt.length < 25 || boilerRe.containsMatchIn(txt)
+                                t == "li" -> txt.length < 20 || boilerRe.containsMatchIn(txt)
+                                t == "ul" || t == "ol" || t == "menu" -> {
+                                    // Navigation-shaped list: every direct
+                                    // item short or boilerplate (the old
+                                    // per-li noise rule dropped these items).
+                                    val items = ch.children().filter { it.normalName() == "li" }.map { it.text().trim() }
+                                    items.isNotEmpty() && items.all { it.length < 20 || boilerRe.containsMatchIn(it) }
+                                }
                                 t.startsWith("h") -> boilerRe.containsMatchIn(txt)
                                 else -> false
                             }
@@ -244,11 +256,47 @@ object FullText {
         walk(root, 0)
         return out
     }
+    // One strip-decision unit: a whole candidate, or one direct li/row
+    // child of a list/table candidate. Site strips used to run per block
+    // (per li), so a marker inside a ul dropped/truncated at that li; run
+    // on whole-candidate text a "^"-anchored truncate never matches and a
+    // drop phrase inside one li loses the whole list. Units restore the
+    // old granularity: stripIndices over unit texts drops only the
+    // matching child and truncates at the matching child (and after it).
+    private data class StripUnit(val candIdx: Int, val el: org.jsoup.nodes.Element, val text: String, val child: Boolean)
+    private fun candUnits(cands: List<Cand>): List<StripUnit> = cands.flatMapIndexed { idx, c ->
+        val kids = when (c.tag) {
+            "ul", "ol", "menu" -> c.el.children().filter { it.normalName() == "li" }
+            "table" -> c.el.select("tr")
+            else -> emptyList()
+        }
+        if (kids.isEmpty()) listOf(StripUnit(idx, c.el, c.text, false))
+        else kids.map { StripUnit(idx, it, it.text().trim(), true) }
+    }
+    // Candidate indices surviving the site strips, decided per unit.
+    private fun keptCandIdx(cands: List<Cand>, host: String): Set<Int> {
+        val units = candUnits(cands)
+        val kept = stripIndices(units.map { it.text }, host).toSet()
+        return units.filterIndexed { i, u -> i in kept }.map { it.candIdx }.toSet()
+    }
     // Sanitized structural HTML for the candidates the site strips keep.
+    // Stripped-out child units are removed from their candidate element
+    // before sanitize, so a kept list/table loses only the marked item.
+    // Consecutive duplicates are suppressed (the old block path did this;
+    // mobile/desktop clones in one container must not read twice).
     private fun emitStructured(cands: List<Cand>, host: String, url: String, dropNoise: Boolean): String {
-        val kept = stripIndices(cands.map { it.text }, host).toSet()
-        return cands.filterIndexed { i, c -> i in kept && (!dropNoise || !c.noise) }
-            .joinToString("") { StructuredArticle.sanitize(it.el, url) }
+        val units = candUnits(cands)
+        val keptUnits = stripIndices(units.map { it.text }, host).toSet()
+        units.filterIndexed { i, u -> i !in keptUnits && u.child }.forEach { it.el.remove() }
+        val keptCands = units.filterIndexed { i, u -> i in keptUnits }.map { it.candIdx }.toSet()
+        val sb = StringBuilder()
+        var prevText: String? = null
+        for ((i, c) in cands.withIndex()) {
+            if (i !in keptCands || (dropNoise && c.noise) || c.text == prevText) continue
+            sb.append(StructuredArticle.sanitize(c.el, url))
+            prevText = c.text
+        }
+        return sb.toString()
     }
     // The Register: the real story is the <article> with the most paragraph
     // text; emit its structural candidates, dropping a section-name kicker.
@@ -348,7 +396,7 @@ object FullText {
         // reach stripIndices to truncate there. emitStructured applies the
         // strips (by index, so duplicates survive by position) then noise.
         val cands = structuralCandidates(root)
-        val keptN = stripIndices(cands.map { it.text }, host).toSet()
+        val keptN = keptCandIdx(cands, host)
         val keptText = cands.filterIndexed { i, c -> i in keptN && !c.noise }.sumOf { it.text.length }
         // If the winning container still hid the text, fall back to every decent paragraph.
         if (keptText < 200) {

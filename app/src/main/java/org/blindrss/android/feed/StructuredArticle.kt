@@ -75,14 +75,27 @@ object StructuredArticle {
         if (h.startsWith("#")) return null
         val m = schemeRe.find(h)
         if (m != null) return when (m.groupValues[1].lowercase()) {
-            "http", "https" -> h.replace(" ", "%20").takeIf { hasHost(it) }
-            "mailto", "tel" -> h.takeIf { it.length > m.value.length && it.none { c -> c.isWhitespace() } }
+            // Backslash in the authority reads as a delimiter to browsers and
+            // Android Uri but not to hasHost, so the opened host could differ
+            // from the validated one. Whitespace in the authority must be
+            // rejected before spaces become %20 and hide it.
+            "http", "https" -> if ('\\' in h || authorityHasWhitespace(h)) null
+                else h.replace(" ", "%20").takeIf { hasHost(it) }
+            // mailto query presets (to/cc/bcc/subject) are invisible to a
+            // reader who only hears the link text: keep the address only.
+            "mailto" -> {
+                val addr = h.substring(m.value.length).substringBefore('?')
+                if (addr.isNotEmpty() && addr.none { it.isWhitespace() } && '\\' !in addr) "mailto:$addr" else null
+            }
+            "tel" -> h.takeIf { it.length > m.value.length && it.none { c -> c.isWhitespace() } && '\\' !in it }
             else -> null
         }
         val b = baseUri(base)
         if (h.startsWith("//")) {
+            if ('\\' in h) return null
             val scheme = b?.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: "https"
-            return "$scheme:$h".replace(" ", "%20").takeIf { hasHost(it) }
+            val url = "$scheme:$h"
+            return if (authorityHasWhitespace(url)) null else url.replace(" ", "%20").takeIf { hasHost(it) }
         }
         if (b == null) return null
         return try {
@@ -98,6 +111,12 @@ object StructuredArticle {
         // URI.resolve against "https://host" (no path) glues the names together.
         else if (u.rawPath.isNullOrEmpty()) java.net.URI("$s://${u.rawAuthority}/") else u
     } catch (_: Exception) { null }
+
+    private fun authorityHasWhitespace(u: String): Boolean {
+        val i = u.indexOf("://"); if (i < 0) return false
+        val auth = u.substring(i + 3).takeWhile { it != '/' && it != '?' && it != '#' && it != '\\' }
+        return auth.any { it.isWhitespace() }
+    }
 
     private fun hasHost(u: String): Boolean {
         val i = u.indexOf("://"); if (i < 0) return false
@@ -157,14 +176,18 @@ object StructuredArticle {
 
         private fun flushPara(buf: Buf, ctx: Ctx) {
             val inl = normalize(buf.spans); buf.spans.clear(); buf.brPending = false
-            flushImages()
             val text = inlineText(inl)
-            if (text.isBlank() || FullText.isAndroidAuthorityPromo(text)) return
+            // Blank/promo text emits no part, but an image queued inside the
+            // block must not be lost with it.
+            if (text.isBlank() || FullText.isAndroidAuthorityPromo(text)) { flushImages(); return }
             val slot = ctx.slot
             if (slot != null) { out += ListItem(inl, slot.depth, slot.ordered, slot.number, slot.used, ctx.quote); slot.used = true }
             // Quote depth only: the UI adds any "Quote:" prefix, so the model
             // text stays the article's own words.
             else out += Paragraph(inl, ctx.quote)
+            // After the part: an image inside this paragraph is announced
+            // after its own paragraph, not before it.
+            flushImages()
         }
 
         fun flow(el: Element, ctx: Ctx, splitBlankLines: Boolean = false) {
@@ -205,7 +228,7 @@ object StructuredArticle {
                 tag == "table" -> { flushPara(buf, ctx); table(e, ctx.deeper()) }
                 tag == "pre" -> { flushPara(buf, ctx); val t = preText(e).trimEnd().trimStart('\n', '\r'); if (t.isNotBlank()) out += Preformatted(t) }
                 tag == "hr" -> flushPara(buf, ctx)
-                tag in blockTags -> { flushPara(buf, ctx); flow(e, ctx.deeper()) }
+                tag in blockTags -> { flushPara(buf, ctx); flow(e, ctx.deeper(), splitBlankLines = true) }
                 // Inline wrapper (span, font) around real blocks: walk it as a container.
                 tag != "a" && e.select(blockSelector).isNotEmpty() -> { flushPara(buf, ctx); flow(e, ctx.deeper()) }
                 else -> { collect(e, buf.spans, null, false, ctx.depth + 1); if (e.text().isNotBlank()) buf.brPending = false }
@@ -301,7 +324,7 @@ object StructuredArticle {
             val role = t.attr("role").trim().lowercase()
             // Layout tables (presentation role, nested tables, a single column,
             // headings in cells) read as ordinary flow, cell by cell.
-            val layout = rows.isEmpty() || role == "presentation" || role == "none" || t.select("table").size > 1 ||
+            val layout = rows.isEmpty() || role == "presentation" || role == "none" || t.select("table").isNotEmpty() ||
                 cellEls.all { it.size <= 1 } || cellEls.any { r -> r.any { it.select("h1, h2, h3, h4, h5, h6").isNotEmpty() } }
             if (layout) {
                 captionEl?.let { flow(it, ctx.copy(slot = null)) }
@@ -335,6 +358,7 @@ object StructuredArticle {
                     r.forEachIndexed { i, c -> if (i > 0) spans += Span(", "); spans += inline(c, ctx.depth + 1) }
                     val inl = normalize(spans)
                     if (inlineText(inl).isNotBlank()) out += Paragraph(inl, ctx.quote)
+                    flushImages()
                 }
                 return
             }
@@ -352,8 +376,8 @@ object StructuredArticle {
                     .joinToString(" ") { inlineText(raws[it].inline).trim() }.trim()
                 grid[x.row] += Cell(x.inline, x.header, x.row, x.col, x.rowSpan, x.colSpan, ch, rh)
             }
-            flushImages()
             out += Table(caption, grid, rows.size, columnCount)
+            flushImages()
         }
     }
 

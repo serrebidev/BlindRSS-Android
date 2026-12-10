@@ -242,6 +242,111 @@ class StructuredReaderTest {
         assertTrue(rtext.contains("city council"))
     }
 
+    // ---- image order (audit reader7 #4): an image inside a block is
+    // announced after that block, never before it ----
+    @Test fun imageInsideParagraphAnnouncedAfterParagraph() {
+        val ps = parts("<p>Before <img alt=\"A chart of sales\" src=\"c.png\"> after words here.</p><p>Trailing paragraph text follows here.</p>",
+            FullText.Presentation(imageAlt = true))
+        val paraAt = ps.indexOfFirst { it is StructuredArticle.Paragraph }
+        val imgAt = ps.indexOfFirst { it is StructuredArticle.Image }
+        assertTrue(paraAt >= 0 && imgAt > paraAt)
+        assertEquals("Before after words here.", StructuredArticle.inlineText((ps[paraAt] as StructuredArticle.Paragraph).inline))
+    }
+    @Test fun imageInBlankParagraphNotLost() {
+        val ps = parts("<p><img alt=\"Solo chart\" src=\"c.png\"></p><p>Real paragraph text that follows here.</p>",
+            FullText.Presentation(imageAlt = true))
+        assertEquals(listOf("Solo chart"), ps.filterIsInstance<StructuredArticle.Image>().map { it.alt })
+    }
+    @Test fun imageInsideTableCellAnnouncedAfterTable() {
+        val ps = parts("<table><tr><th>Name</th><th>Score</th></tr><tr><td>Alpha <img alt=\"Chart note\" src=\"c.png\"></td><td>42</td></tr></table>",
+            FullText.Presentation(imageAlt = true))
+        val tableAt = ps.indexOfFirst { it is StructuredArticle.Table }
+        val imgAt = ps.indexOfFirst { it is StructuredArticle.Image }
+        assertTrue(tableAt >= 0 && imgAt > tableAt)
+    }
+    @Test fun blankHeaderCellSpeaksBlank() {
+        val t = parts("<table><tr><th></th><th>Points</th></tr><tr><th scope=\"row\">Alpha</th><td>10</td></tr></table>")
+            .filterIsInstance<StructuredArticle.Table>().single()
+        val blankHead = t.rows.flatten().firstOrNull { it.header && StructuredArticle.inlineText(it.inline).isBlank() }
+        assertNotNull(blankHead)
+        assertEquals("blank", StructuredArticle.spokenCell(blankHead!!))
+    }
+    @Test fun nestedTableReadsAsFlowNotDataTable() {
+        val ps = parts("<table><tr><td>Outer cell text here<table><tr><td>Inner cell text</td></tr></table></td><td>Second outer cell</td></tr></table>")
+        assertTrue(ps.none { it is StructuredArticle.Table })
+        val text = ps.joinToString(" ") { StructuredArticle.textOf(it) }
+        assertTrue(text.contains("Outer cell text here")); assertTrue(text.contains("Inner cell text"))
+    }
+    @Test fun containerBlankLinesSplitParagraphs() {
+        val paras = parts("<div>First loose paragraph text here.\n\nSecond loose paragraph text here.</div>")
+            .filterIsInstance<StructuredArticle.Paragraph>()
+        assertEquals(listOf("First loose paragraph text here.", "Second loose paragraph text here."),
+            paras.map { StructuredArticle.inlineText(it.inline) })
+    }
+
+    // ---- link hardening (audit reader7 #9) ----
+    @Test fun resolveLinkRejectsPresetMailtoParamsAndBadAuthorities() {
+        assertEquals("mailto:a@b.com", StructuredArticle.resolveLink("mailto:a@b.com?to=hidden@x.com&cc=other@x.com&subject=hi", base))
+        assertNull(StructuredArticle.resolveLink("mailto:?to=hidden@x.com", base))
+        assertNull(StructuredArticle.resolveLink("https://exa mple.com/x", base))
+        assertNull(StructuredArticle.resolveLink("https://good.com\\@evil.com/x", base))
+        assertNull(StructuredArticle.resolveLink("//exa mple.com/x", base))
+        // A space in the path is still encoded, not rejected.
+        assertEquals("https://a.com/a%20b", StructuredArticle.resolveLink("https://a.com/a b", base))
+    }
+
+    // ---- extract granularity (audit reader7 #5/#6/#7) ----
+    @Test fun skyFooterMarkerInsideListTruncatesAtItem() {
+        val html = "<html><body><article><p>$body1</p><p>$body2</p>" +
+            "<ul><li>More from Sky News</li><li>Headline after the footer marker</li></ul>" +
+            "<p>Promo after the list should not survive extraction at all.</p></article></body></html>"
+        val out = FullText.extract(html, "https://news.sky.com/story")
+        assertTrue(out.contains("city council"))
+        assertFalse(out.contains("More from Sky News")); assertFalse(out.contains("Headline after"))
+        assertFalse(out.contains("Promo after the list"))
+    }
+    @Test fun nineToFiveTruncateMarkerSecondListItem() {
+        val html = "<html><body><article><p>$body1</p><p>$body2</p>" +
+            "<ul><li>First good list item with enough text</li><li>Worth checking out on Amazon deals today</li><li>Third item after the marker</li></ul>" +
+            "<p>$body3</p></article></body></html>"
+        val out = FullText.extract(html, "https://9to5mac.com/story")
+        assertTrue(out.contains("First good list item"))
+        assertFalse(out.contains("Worth checking out")); assertFalse(out.contains("Third item after"))
+        assertFalse(out.contains("construction could begin"))
+    }
+    @Test fun nineToFiveDropPhraseInsideOneListItemKeepsList() {
+        val html = "<html><body><article><p>$body1</p><p>$body2</p>" +
+            "<ul><li>Useful item one with enough text here</li>" +
+            "<li>FTC: We use income earning auto affiliate links. Read more. More.</li>" +
+            "<li>Useful item two with enough text here</li></ul>" +
+            "<p>$body3</p></article></body></html>"
+        val out = FullText.extract(html, "https://9to5mac.com/story")
+        assertTrue(out.contains("Useful item one")); assertTrue(out.contains("Useful item two"))
+        assertFalse(out.contains("FTC:"))
+    }
+    @Test fun extractSuppressesConsecutiveDuplicates() {
+        val html = "<html><body><article><p>$body1</p><p>$body1</p><p>$body2</p><p>$body3</p></article></body></html>"
+        val out = FullText.extract(html, "https://example.com/story")
+        assertEquals(1, out.split(body1).size - 1)
+        assertTrue(out.contains("Residents"))
+    }
+    @Test fun extractDropsShortNavigationList() {
+        val html = "<html><body><article><p>$body1</p><p>$body2</p>" +
+            "<ul><li>Home</li><li>News</li></ul><p>$body3</p></article></body></html>"
+        val out = FullText.extract(html, "https://example.com/story")
+        assertTrue(out.contains("city council"))
+        assertFalse(out.contains("<li>Home</li>"))
+    }
+    @Test fun extractKeepsFigcaptionAndOrphanListItem() {
+        val html = "<html><body><article><p>$body1</p><p>$body2</p>" +
+            "<figure><img alt=\"Chart\" src=\"c.png\"><figcaption>Sales rose 12 percent in 2025.</figcaption></figure>" +
+            "<div><li>Loose orphan item text that matters here.</li></div>" +
+            "<p>$body3</p></article></body></html>"
+        val out = FullText.extract(html, "https://example.com/story")
+        assertTrue(out.contains("Sales rose 12 percent"))
+        assertTrue(out.contains("Loose orphan item text"))
+    }
+
     // ---- plain mode unchanged ----
     @Test fun plainBlocksUnchangedForStructuredFixture() {
         val blocks = FullText.blocks("<h2>Section</h2><p>First paragraph with enough text to read.</p>" +

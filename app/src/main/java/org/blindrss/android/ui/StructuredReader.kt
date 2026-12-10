@@ -30,8 +30,17 @@ import org.blindrss.android.feed.FullText
 import org.blindrss.android.feed.StructuredArticle
 
 // Wrapper so produceState can tell "still parsing" (null state) from
-// "parsed and fell back to the plain reader" (parts == null).
-internal data class StructuredParse(val parts: List<StructuredArticle.Part>?)
+// "parsed and fell back to the plain reader" (parts == null). The key pins
+// the inputs the parse ran for: produceState keeps its old value while a
+// reparse runs after a key change, so a state whose key does not match the
+// current composition must be ignored as still-parsing, never shown stale.
+internal data class StructuredParseKey(
+    val bodyHtml: String,
+    val url: String,
+    val structured: Boolean,
+    val presentation: FullText.Presentation
+)
+internal data class StructuredParse(val key: StructuredParseKey, val parts: List<StructuredArticle.Part>?)
 
 // Spans -> AnnotatedString with a real Url link per validated span. Pure
 // (no Compose runtime state), so unit tests can assert the link ranges.
@@ -119,15 +128,19 @@ private fun StructuredTable(t: StructuredArticle.Table) {
         for (row in t.rows) {
             Row(Modifier.fillMaxWidth()) {
                 for (cell in row.sortedBy { it.column }) {
+                    // Spoken header association fallback: only where no link
+                    // would be lost (a contentDescription replaces the cell
+                    // text, links included). spokenCell also covers blank
+                    // header cells ("blank"), which must stay spoken stops.
+                    val spoken = if (cell.inline.none { it.url != null }) StructuredArticle.spokenCell(cell) else null
+                    // Semantics on the cell Text itself, merged, so the
+                    // contentDescription replaces the text on the one spoken
+                    // node and collectionItemInfo sits on that same node
+                    // (a wrapper node would double-speak wrapper + text).
                     val mod = Modifier.weight(cell.colSpan.toFloat()).padding(end = 8.dp, bottom = 6.dp)
-                        .semantics {
+                        .semantics(mergeDescendants = true) {
                             collectionItemInfo = CollectionItemInfo(cell.row, cell.rowSpan, cell.column, cell.colSpan)
-                            // Spoken header association fallback: only where no
-                            // link would be lost (a contentDescription replaces
-                            // the cell text, links included).
-                            if (!cell.header && cell.inline.none { it.url != null }) {
-                                StructuredArticle.spokenCell(cell)?.let { contentDescription = it }
-                            }
+                            if (spoken != null) contentDescription = spoken
                         }
                     val ann = buildAnnotated(cell.inline, linkColor = primary)
                     if (ann.text.isBlank()) {

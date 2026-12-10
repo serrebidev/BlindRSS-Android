@@ -503,17 +503,32 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val rQuotes by vm.repo.settings.readerQuotes.collectAsState(false)
                 val rLinks by vm.repo.settings.readerLinkTargets.collectAsState(false)
                 val rAlt by vm.repo.settings.readerImageAlt.collectAsState(false)
-                val rStructured by vm.repo.settings.readerStructured.collectAsState(true)
+                // Boolean? with null initial: while DataStore has not
+                // emitted, the stored value is unknown. Assuming true here
+                // flashed the structured reader (and its parse) for users
+                // who stored it off.
+                val rStructured by vm.repo.settings.readerStructured.collectAsState<Boolean?>(null)
                 val presentation = remember(rBullets, rQuotes, rLinks, rAlt) { FullText.Presentation(rBullets, rQuotes, rLinks, rAlt) }
                 // Structured parse off the main thread. null state = still
                 // parsing; a null parts list = fell back to the plain reader.
-                val structuredState by produceState<StructuredParse?>(null, bodyHtml, a.url, rStructured, presentation) {
-                    value = if (!rStructured) StructuredParse(null)
-                        else StructuredParse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { StructuredArticle.parse(bodyHtml, a.url, presentation) })
+                // produceState keeps its previous value while a reparse runs
+                // after a key change, so the settled state is only the one
+                // whose key matches the current inputs; a mismatched state
+                // is still-parsing and its stale parts are never shown.
+                val parseKey = StructuredParseKey(bodyHtml, a.url, rStructured == true, presentation)
+                val structuredState by produceState<StructuredParse?>(null, parseKey) {
+                    value = if (!parseKey.structured) StructuredParse(parseKey, null)
+                        else StructuredParse(parseKey, kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { StructuredArticle.parse(bodyHtml, a.url, presentation) })
                 }
-                val structuredParts = structuredState?.parts?.takeIf { it.isNotEmpty() }
-                val useStructured = rStructured && structuredParts != null
-                val wantPlain = !useStructured && structuredState != null
+                val settledState = structuredState?.takeIf { it.key == parseKey }
+                val structuredParts = if (rStructured == true) settledState?.parts?.takeIf { it.isNotEmpty() } else null
+                val useStructured = rStructured == true && structuredParts != null
+                // Settling while the stored flag is unknown or the parse for
+                // the current inputs has not landed: emit no body row at
+                // all (no stale parts, no "Preparing" stop that vanishes,
+                // no wrong "No article text" stop for a non-empty article).
+                val settling = rStructured == null || (rStructured == true && settledState == null)
+                val wantPlain = !useStructured && !settling
                 val styledBlocks = remember(bodyHtml, presentation, wantPlain) { if (!wantPlain) emptyList() else FullText.blocksStyled(bodyHtml, presentation) }
                 // Translation (Settings > Reading) works on the unstyled blocks and is
                 // only ever offered per article on demand, never automatic on open.
@@ -554,15 +569,21 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                     // reads (the old "Article body" bug). While a translation is
                     // shown, rows are the plain translated blocks above; Show
                     // original restores the structured rows below in one toggle.
+                    // String keys: the three header items above are unkeyed
+                    // and take Int keys 0, 1, 2, so an Int index key here
+                    // would collide with them across the whole LazyColumn.
                     if (!showingTranslated && useStructured) {
                         val sp = structuredParts!!
-                        items(sp.size, key = { it }) { i -> StructuredPart(sp[i], presentation) }
-                    } else if (!showingTranslated && rStructured && structuredState == null) {
-                        if (bodyHtml.isNotBlank()) item { Text("Preparing article", style = MaterialTheme.typography.bodyLarge) }
+                        items(sp.size, key = { "body-$it" }) { i -> StructuredPart(sp[i], presentation) }
+                    } else if (!showingTranslated && settling) {
+                        // Still settling (stored flag unknown or parse of the
+                        // current inputs pending): emit no body row. A
+                        // "Preparing article" stop would vanish under focus,
+                        // and the empty-text message would be a wrong stop.
                     } else if (blocks.isEmpty()) {
                         item { Text("No article text available. Use Open externally to read in your browser.", style = MaterialTheme.typography.bodyLarge) }
                     } else {
-                        items(blocks.size, key = { it }) { i ->
+                        items(blocks.size, key = { "body-$it" }) { i ->
                             val b = blocks[i]
                             if (b.heading) Text(b.text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() })
                             else Text(b.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(bottom = 10.dp))
