@@ -187,7 +187,7 @@ class BackupRoomTest {
                 db2.feedDao().insert(FeedEntity(id = 99L, url = "https://junk.example/feed", title = "Junk"))
                 db2.articleDao().insertAll(listOf(ArticleEntity(id = "keep-me", feedId = 99L, title = "Keep", url = "https://junk.example/1", content = "keep")))
                 val backup2 = backupFor(db2, episodes)
-                fun assertUntouched() {
+                suspend fun assertUntouched() {
                     assertNotNull(db2.articleDao().byId("keep-me"))
                     assertNull(db2.articleDao().byId("a1"))
                 }

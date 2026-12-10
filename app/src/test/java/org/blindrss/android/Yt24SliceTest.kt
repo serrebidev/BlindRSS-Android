@@ -97,7 +97,7 @@ class Yt24SliceTest {
 
     // ---- embedded chapters fixtures ----
     private fun u32(v: Int) = byteArrayOf((v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte())
-    private fun u64(v: Long): ByteArray { val b = ByteArray(8); for (i in 7 downTo 0) { b[i] = (v and 0xFF).toByte(); v = v ushr 8 }; return b }
+    private fun u64(v: Long): ByteArray { val b = ByteArray(8); var x = v; for (i in 7 downTo 0) { b[i] = (x and 0xFF).toByte(); x = x ushr 8 }; return b }
     private fun frame(id: String, body: ByteArray): ByteArray {
         val n = body.size
         return id.toByteArray(Charsets.ISO_8859_1) + u32(n) + byteArrayOf(0, 0) + body

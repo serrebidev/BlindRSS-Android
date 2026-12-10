@@ -32,7 +32,7 @@ class ForumThreadsTest {
 
     private fun lemmyComment(id: Int, content: String, path: String, creator: String?, actor: String = "", deleted: Boolean = false) = run {
         val creatorJson = if (creator == null) "" else ""","creator":{"name":"$creator","actor_id":"$actor"}"""
-        """{"comment":{"id":$id,"content":"$content","path":"$path","published":"2024-01-02T04:00:00"${if (deleted) ","deleted":true" else ""}}$creatorJson}"""
+        """{"comment":{"id":$id,"content":"$content","path":"$path","published":"2024-01-02T04:00:00"${if (deleted) ",\"deleted\":true" else ""}}$creatorJson}"""
     }
 
     // ---- Lemmy v3: page-number pagination, deleted parent keeps its place,
