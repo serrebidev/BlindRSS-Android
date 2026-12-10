@@ -18,6 +18,9 @@ import org.blindrss.android.feed.*
 import org.blindrss.android.providers.*
 import org.blindrss.android.settings.ProviderType
 import org.blindrss.android.settings.SettingsStore
+import org.blindrss.android.sync.NotifyItem
+import org.blindrss.android.sync.NotifyPlanner
+import java.util.concurrent.TimeUnit
 
 class Repository(val ctx: Context) {
     // One database and one HTTP cache per process: the background worker builds its own Repository, and two Room
@@ -102,7 +105,7 @@ class Repository(val ctx: Context) {
         val feed = feeds.byId(id)!!
         saveArticles(feed, parsed.articles); feed
     }
-    suspend fun refreshFeed(feed: FeedEntity): Int = withContext(Dispatchers.IO) {
+    suspend fun refreshFeed(feed: FeedEntity, notifyOut: MutableList<NotifyItem>? = null): Int = withContext(Dispatchers.IO) {
         try { val parsed = if (MediaSites.listingKind(feed.url) != null) fetchListingFeed(feed.url) else {
                 val xml = fetchFeed(feed.url) ?: run { feeds.markSuccess(feed.id, System.currentTimeMillis(), ""); return@withContext 0 }
                 val p = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
@@ -113,7 +116,7 @@ class Repository(val ctx: Context) {
                 if (p != null && (p.articles.isNotEmpty() || looksLikeFeed(xml))) p
                 else ytdlpListing(feed.url)?.let { (t, items) -> ParsedFeed(t, items.map { ParsedArticle(it.url, it.title, it.url, "", "", if (it.dateMs > 0) it.dateMs else System.currentTimeMillis(), it.author, null, null) }) } ?: (p ?: FeedParser.parse(xml, feed.url))
             }
-            val n = saveArticles(feed, parsed.articles)
+            val n = saveArticles(feed, parsed.articles, notifyOut = notifyOut)
             feeds.markSuccess(feed.id, System.currentTimeMillis(), parsed.title)
             feeds.updateMeta(feed.id, parsed.title, parsed.description); n
         } catch (e: Exception) { feeds.markFailure(feed.id, e.message, System.currentTimeMillis()); throw e }
@@ -147,28 +150,73 @@ class Repository(val ctx: Context) {
             articles.rekey(from, to); misc.rekeyDownload(from, to); misc.rekeyPlayback(from, to); misc.rekeyChapters(from, to) }
         for ((from, to) in rekeyPlan(misc.deletedByFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) misc.rekeyDeleted(from, to)
     }
-    data class RefreshResult(val newArticles: Int, val toNotify: Int, val failedFeeds: Int, val localFeeds: Int, val providerError: String?, val nothingWorked: Boolean)
+    data class RefreshResult(val newArticles: Int, val toNotify: Int, val failedFeeds: Int, val localFeeds: Int, val providerError: String?, val nothingWorked: Boolean, val notifyItems: List<NotifyItem> = emptyList())
     // One refresh for the Refresh button and the background worker: local feeds 8 at a time, then the provider.
     // Provider-owned feeds (remoteId set) come only from the provider, never fetched directly, so nothing doubles.
     // manual: also asks the provider's server to fetch its feeds first (Miniflux), so new items appear on the next sync.
     suspend fun refreshAll(manual: Boolean = false): RefreshResult = withContext(Dispatchers.IO) {
         val local = feeds.all().filter { it.remoteId == null }; val gate = Semaphore(8)
-        val counts = coroutineScope { local.map { f -> async { gate.withPermit { try { refreshFeed(f) to f.muted } catch (_: Exception) { null } } } }.awaitAll() }
-        var total = counts.sumOf { it?.first ?: 0 }; var notify = counts.sumOf { if (it == null || it.second) 0 else it.first }
+        // Each feed collects its own notify items (concurrent inserts never share a list).
+        val counts = coroutineScope { local.map { f -> async { gate.withPermit { try { val items = mutableListOf<NotifyItem>(); val n = refreshFeed(f, items); Triple(n, f.muted, items) } catch (_: Exception) { null } } } }.awaitAll() }
+        var total = counts.sumOf { it?.first ?: 0 }
+        val notifyItems = counts.flatMap { it?.third ?: emptyList() }.toMutableList()
         val p0 = buildProvider()
         if (manual) try { p0?.refreshServer() } catch (_: Exception) {}
-        val err = p0?.let { p -> try { val (_, n, quiet) = syncWith(p); total += n; notify += n - quiet; null } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
+        val err = p0?.let { p -> try { val (_, n, _) = syncWith(p, notifyItems); total += n; null } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
         automaticArchiveRecovery()
         trimFeeds()
+        // Trim/retention may have deleted a just-inserted article before its
+        // notification posts; keep only rows that survived.
+        val survived = if (notifyItems.isEmpty()) emptyList() else { val ids = articles.existingIds(notifyItems.map { it.id }).toHashSet(); notifyItems.filter { it.id in ids } }
         saveOfflineText()
         val failed = counts.count { it == null }
-        RefreshResult(total, notify, failed, local.size, err, failed == local.size && (p0 == null || err != null) && (local.isNotEmpty() || p0 != null))
+        RefreshResult(total, survived.size, failed, local.size, err, failed == local.size && (p0 == null || err != null) && (local.isNotEmpty() || p0 != null), survived)
     }
     // Settings > Sync > Keep per feed: drop the oldest beyond the limit, favorites always kept.
     // Retention by age (Settings > Sync) drops non-favorites older than the cutoff.
     private suspend fun trimFeeds() { val keep = settings.maxPerFeed.first(); if (keep > 0) for (f in feeds.all()) articles.trimFeed(f.id, keep)
         val days = settings.retentionDays.first(); if (days > 0) articles.deleteOlderThan(System.currentTimeMillis() - days * 86_400_000L) }
-    private suspend fun saveArticles(feed: FeedEntity, all: List<ParsedArticle>, recovered: Boolean = false): Int {
+    // Cookie-free fetch for Sky resolution only: the Podfollow link comes
+    // from untrusted summary HTML, so it must never carry the user's site
+    // clearance cookies (fetchFeed/fetchText attach them). HTTPS only, a
+    // real per-call timeout, and a response size cap.
+    private suspend fun skyFetch(url: String): String = withContext(Dispatchers.IO) {
+        val uri = try { java.net.URI(url) } catch (_: Exception) { throw java.io.IOException("Bad Sky resolution URL") }
+        if (!uri.scheme.equals("https", true) || uri.host.isNullOrBlank()) throw java.io.IOException("Sky resolution URL is not HTTPS: $url")
+        val client = http.newBuilder().callTimeout(15, TimeUnit.SECONDS).connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).build()
+        client.newCall(Request.Builder().url(url).header("User-Agent", "BlindRSS").build()).execute().use { r ->
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url")
+            val body = r.body ?: throw java.io.IOException("Empty response for $url")
+            val bytes = body.bytes()
+            if (bytes.size > 2_000_000) throw java.io.IOException("Response too large for $url")
+            decode(bytes, body.contentType()?.charset()) }
+    }
+    // Sky podcast media for one parsed batch, keyed by index into the batch:
+    // resolved audio where the summary links a Podfollow series, nothing
+    // where the enclosure is only an image. One resolver per batch caches
+    // each series feed. Failures degrade to the unresolved decision and
+    // never fail the refresh that carries the batch.
+    private suspend fun skyMediaFor(parsed: List<ParsedArticle>): Map<Int, Pair<String?, String?>> {
+        // Only items whose summary links a Podfollow series are resolved
+        // over the network; other Sky items merely lose an image enclosure
+        // (a thumbnail is not a playable episode, so it must not reach the
+        // Podcasts list or the player). The resolver's article-page fetch
+        // stays unused here: it would fetch every Sky story page per refresh.
+        val candidates = parsed.withIndex().filter { (_, p) ->
+            SkyPodcast.isSkyNewsUrl(p.url) && !SkyPodcast.isAudioMedia(p.mediaUrl, p.mediaType) &&
+                (SkyPodcast.isImageMedia(p.mediaUrl, p.mediaType) || SkyPodcast.podfollowUrl(p.content + "\n" + p.description) != null) }
+        if (candidates.isEmpty()) return emptyMap()
+        val resolver = SkyResolver { url -> skyFetch(url) }
+        val out = mutableMapOf<Int, Pair<String?, String?>>()
+        for ((idx, p) in candidates) {
+            val hint = p.content + "\n" + p.description
+            val resolved = if (SkyPodcast.podfollowUrl(hint) == null) null
+                else try { resolver.resolve(p.url, p.title, hint) } catch (_: Exception) { null }
+            out[idx] = SkyPodcast.desiredMedia(p.mediaUrl, p.mediaType, resolved)
+        }
+        return out
+    }
+    private suspend fun saveArticles(feed: FeedEntity, all: List<ParsedArticle>, recovered: Boolean = false, notifyOut: MutableList<NotifyItem>? = null): Int {
         // With a per-feed limit, a long feed only contributes its newest items, so trimmed ones never return as new.
         // Recovered archive episodes skip the limit and the retention cutoff:
         // the back catalog is the point, and the trim queries exempt __archive.
@@ -181,14 +229,28 @@ class Repository(val ctx: Context) {
         // Recovered episodes were already deduplicated enclosure-first, so the
         // link-only synced filter (which drops shared-link podcasts) is skipped.
         val deleted = misc.deletedIds().toHashSet(); val synced = if (recovered) emptySet() else articles.syncedUrls(feed.id).filter { it.isNotEmpty() }.toHashSet()
-        val entities = parsed.filter { p -> FeedParser.stableId(feed.url, p.guid) !in deleted && p.url !in synced }.mapNotNull { p ->
-            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules)?.let { a ->
+        val skyMedia = try { skyMediaFor(parsed) } catch (_: Exception) { emptyMap() }
+        val entities = parsed.withIndex().filter { (_, p) -> FeedParser.stableId(feed.url, p.guid) !in deleted && p.url !in synced }.mapNotNull { (idx, p) ->
+            val media = skyMedia[idx] ?: (p.mediaUrl to p.mediaType)
+            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = media.first, mediaType = media.second, chaptersUrl = p.chaptersUrl), rules)?.let { a ->
                 // Quiet insertion: years of history must not alert as brand-new
                 // episodes. Filter rules still ran first, delete rules included.
                 if (!recovered) a else ArchiveRecovery.markRecovered(a) } }
         val rows = articles.insertAll(entities)
-        return if (recovered) rows.count { it != -1L }
-            else entities.zip(rows).count { (a, row) -> row != -1L && "__no_notify" !in a.labels.split(",") }
+        // Backfill: insertAll IGNORE never heals a row stored before Sky
+        // resolution existed (its image mediaUrl would survive forever).
+        // Update media only, keyed by the stable id, so read/favorite/labels
+        // and identity are untouched. Full parsed items carry the summary
+        // the Podfollow link lives in; list rows truncate it away.
+        for ((idx, desired) in skyMedia) { val p = parsed[idx]; val id = FeedParser.stableId(feed.url, p.guid)
+            val existing = articles.byId(id) ?: continue
+            if (existing.mediaUrl != desired.first || existing.mediaType != desired.second) articles.setMedia(id, desired.first, desired.second) }
+        val inserted = entities.zip(rows).filter { (_, row) -> row != -1L }
+        // Notify candidates flow only from a refresh (callers that pass a
+        // list): first add, feed move and archive recovery pass none, and
+        // recovered rows are excluded by the planner predicate anyway.
+        if (notifyOut != null && !recovered) for ((a, _) in inserted) if (NotifyPlanner.isEligible(a, feed.muted)) notifyOut += NotifyPlanner.itemOf(a, feed.title)
+        return inserted.size
     }
     // Filter rules run on every arriving article, from feeds and providers alike; null means "delete".
     // A rule's action may be an ordered comma-separated pipeline (desktop
@@ -498,7 +560,7 @@ class Repository(val ctx: Context) {
     }
     // Mirrors the account: feeds added, renamed, moved or removed on the server; new articles inserted;
     // read and favorite state of known articles updated. Returns feeds, new articles, new articles not to notify about.
-    private suspend fun syncWith(p: SyncProvider): Triple<Int, Int, Int> {
+    private suspend fun syncWith(p: SyncProvider, notifyOut: MutableList<NotifyItem>? = null): Triple<Int, Int, Int> {
         flushOutbox(p)
         val remoteFeeds = p.fetchFeeds(); val remoteIds = remoteFeeds.map { it.remoteId }.toSet()
         for (f in feeds.all()) if (f.remoteId != null && f.remoteId !in remoteIds) { articles.deleteByFeed(f.id); feeds.delete(f) }
@@ -528,7 +590,10 @@ class Repository(val ctx: Context) {
                 ArchiveRecovery.SyncMatch.Insert -> {}
             }
             val a = applyRules(ArticleEntity(id, feed.id, ra.title, ra.url, ra.content, "", ra.date, ra.author, ra.isRead, ra.isFavorite, ra.mediaUrl, remoteId = ra.remoteId), rules) ?: continue
-            if (articles.insertAll(listOf(a)).firstOrNull() != -1L) { added++; if (feed.muted || "__no_notify" in a.labels.split(",")) quiet++ }
+            if (articles.insertAll(listOf(a)).firstOrNull() != -1L) { added++
+                // Same predicate as direct refresh: muted, already-read (on the
+                // server or by a mark_read rule), __no_notify and __archive stay quiet.
+                if (NotifyPlanner.isEligible(a, feed.muted)) notifyOut?.add(NotifyPlanner.itemOf(a, feed.title)) else quiet++ }
         }
         // Items read elsewhere drop out of the server's unread list; mirror that here.
         p.unreadIds()?.let { unread -> articles.unreadRemote().filter { it.feedId in owned && it.remoteId !in unread && it.id !in pending }.map { it.id }.chunked(500).forEach { articles.markRead(it) } }

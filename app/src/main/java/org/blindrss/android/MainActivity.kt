@@ -14,12 +14,21 @@ import kotlinx.coroutines.launch
 import org.blindrss.android.ui.*
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        // Notification tap target (issue #10): the article id to open, set
+        // from the tapping intent and consumed by the composition, which
+        // owns the NavController. A StateFlow replays a cold-start tap.
+        val pendingArticle = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    }
     private var vmRef: AppViewModel? = null
     private fun handleOAuth(intent: android.content.Intent?) {
         val code = intent?.data?.takeIf { it.scheme == "blindrss" && it.host == "oauth" }?.getQueryParameter("code") ?: return
         vmRef?.exchangeOAuth(code)
     }
-    override fun onNewIntent(intent: android.content.Intent) { super.onNewIntent(intent); handleOAuth(intent) }
+    private fun handleArticleIntent(intent: android.content.Intent?) {
+        intent?.getStringExtra(org.blindrss.android.sync.EXTRA_OPEN_ARTICLE)?.takeIf { it.isNotBlank() }?.let { pendingArticle.value = it }
+    }
+    override fun onNewIntent(intent: android.content.Intent) { super.onNewIntent(intent); setIntent(intent); handleOAuth(intent); handleArticleIntent(intent) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val appVm = androidx.lifecycle.ViewModelProvider(this)[AppViewModel::class.java]
@@ -27,6 +36,7 @@ class MainActivity : ComponentActivity() {
         if (org.blindrss.android.CrashLog.read(this).isNotEmpty()) appVm.announce("BlindRSS crashed last time. The crash report is in Settings, About.")
         appVm.runStartupImports(this)
         handleOAuth(intent)
+        handleArticleIntent(intent)
         if (savedInstanceState == null) {
             appVm.refreshOnLaunch()
             appVm.checkAppUpdate()
@@ -41,8 +51,18 @@ class MainActivity : ComponentActivity() {
                     // Restore the last view/feed at launch (desktop
                     // remember-last-feed; Settings > Sync can turn it off)
                     // and record content routes as they change.
+                    // Notification tap: open the tapped article through the
+                    // normal open-mode decision (reader/player/browser). A
+                    // since-trimmed or deleted article lands on Unread.
                     androidx.compose.runtime.LaunchedEffect(nav) {
-                        if (appVm.repo.settings.restoreLastView.first()) {
+                        MainActivity.pendingArticle.collect { id ->
+                            if (id != null) {
+                                MainActivity.pendingArticle.value = null
+                                val a = try { appVm.repo.articles.byId(id) } catch (_: Exception) { null }
+                                if (a != null) vm.openArticle(this@MainActivity, a, nav) else try { nav.navigate("articles/unread") } catch (_: Exception) {}
+                            } } }
+                    androidx.compose.runtime.LaunchedEffect(nav) {
+                        if (MainActivity.pendingArticle.value == null && appVm.repo.settings.restoreLastView.first()) {
                             val last = appVm.repo.settings.lastRoute.first()
                             if (last.startsWith("articles/")) try { nav.navigate(last) } catch (_: Exception) {}
                         }
