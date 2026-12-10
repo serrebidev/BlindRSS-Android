@@ -9,8 +9,12 @@ import org.json.JSONObject
 // path covers member-only archives and has no Android account setting).
 // Parsing is pure; Repository fetches.
 object ForumText {
-    enum class Kind { REDDIT, LEMMY, GROUPS_IO, GOOGLE_GROUPS }
-    data class Target(val kind: Kind, val jsonUrl: String, val commentsUrl: String? = null)
+    enum class Kind { REDDIT, LEMMY, GROUPS_IO, GOOGLE_GROUPS, DISCOURSE, GOOGLE_SUPPORT }
+    // origin/entityId carry the validated instance origin (scheme://host:port)
+    // and the post/topic/thread id for the expanded fetch-lambda routes in
+    // ForumThreads (Lemmy, Discourse, Google Help); jsonUrl/commentsUrl stay
+    // for the legacy single-fetch routes and existing callers/tests.
+    data class Target(val kind: Kind, val jsonUrl: String, val commentsUrl: String? = null, val origin: String = "", val entityId: String = "")
 
     private const val MAX_COMMENTS = 100
     private const val MAX_EXPANDED_COMMENTS = 10000
@@ -26,15 +30,42 @@ object ForumText {
         }
         if (GoogleGroups.isThreadUrl(articleUrl)) return Target(Kind.GOOGLE_GROUPS, articleUrl)
         if (GroupsIo.isThreadUrl(articleUrl)) return Target(Kind.GROUPS_IO, articleUrl)
-        // Lemmy post pages are /post/<id> on the instance that served the feed;
-        // requiring the feed on the same host keeps blog /post/123 URLs out.
+        // Lemmy post pages are /post/<id> on any instance (links cross
+        // instances, and a link may be opened by URL with no feed at all).
+        // The strict numeric route is only a candidate (desktop parity):
+        // ForumThreads confirms a real Lemmy API post_view before rendering
+        // and returns "" otherwise, so blog /post/123 pages fail closed to
+        // article extraction. feedUrl is kept for signature compatibility.
+        val scheme = (u.scheme ?: "").lowercase()
+        fun originOf(): String? {
+            if (scheme != "http" && scheme != "https") return null
+            val auth = (u.authority ?: "").substringAfterLast("@")
+            if (auth.isBlank() || host.isBlank()) return null
+            return "$scheme://$auth"
+        }
         val post = Regex("^/post/(\\d+)/?$").find(path)
         if (post != null) {
-            val feedHost = try { java.net.URI(feedUrl).host?.lowercase() } catch (_: Exception) { null }
-            if (feedHost != null && feedHost == host) {
+            val origin = originOf()
+            if (origin != null) {
                 val id = post.groupValues[1]
-                val base = "https://$host"
-                return Target(Kind.LEMMY, "$base/api/v3/post?id=$id", "$base/api/v3/comment/list?post_id=$id&max_depth=8&limit=100&sort=Hot")
+                return Target(Kind.LEMMY, "$origin/api/v3/post?id=$id", "$origin/api/v3/comment/list?post_id=$id&max_depth=8&limit=100&sort=Hot", origin, id)
+            }
+        }
+        // Google Help Community threads: support.google.com/<product>/thread/<id>[/slug]
+        if (host == "support.google.com") {
+            val m = Regex("^/[A-Za-z0-9_-]+/thread/([0-9]+)(?:/[^/?#]+)?/?$", RegexOption.IGNORE_CASE).find(path)
+            val origin = originOf()
+            if (m != null && origin != null) return Target(Kind.GOOGLE_SUPPORT, articleUrl.trim(), null, origin, m.groupValues[1])
+        }
+        // Discourse topics: /t/<slug>/<id> or /t/<id>, optional post number.
+        // Any host is a candidate; the topic JSON post_stream shape confirms
+        // it in ForumThreads, exactly like the Lemmy candidate above.
+        val topic = Regex("^/t/(?:[^/]+/)?([0-9]+)(?:/[0-9]+)?/?$", RegexOption.IGNORE_CASE).find(path)
+        if (topic != null) {
+            val origin = originOf()
+            if (origin != null) {
+                val id = topic.groupValues[1]
+                return Target(Kind.DISCOURSE, "$origin/t/$id.json?print=true", null, origin, id)
             }
         }
         return null
@@ -44,6 +75,8 @@ object ForumText {
         Kind.REDDIT -> redditHtml(payloads.firstOrNull() ?: "")
         Kind.LEMMY -> lemmyHtml(payloads.getOrNull(0) ?: "", payloads.getOrNull(1) ?: "")
         Kind.GOOGLE_GROUPS -> GoogleGroups.threadHtml(payloads.firstOrNull() ?: "", target.jsonUrl)
+        Kind.DISCOURSE -> ForumThreads.discourseHtml(payloads.firstOrNull() ?: "", target.origin, target.entityId)
+        Kind.GOOGLE_SUPPORT -> ForumThreads.googleSupportHtml(payloads.firstOrNull() ?: "")
         // Payloads are the topic's pages, in order (Repository follows the
         // "next page" links); render them as one document.
         Kind.GROUPS_IO -> { val pages = payloads.map { GroupsIo.parseTopicPage(it, target.jsonUrl) }
@@ -206,24 +239,38 @@ object ForumText {
             var r = 0; for (i in 0 until minOf(a.size, b.size)) { if (a[i] != b[i]) { r = a[i] - b[i]; break } }
             if (r != 0) r else a.size - b.size
         }.map { it.second }
+    private fun lemmyHostOf(url: String): String = try { (java.net.URI(url).host ?: "").lowercase() } catch (_: Exception) { "" }
     fun lemmyHtml(postJson: String, commentsJson: String): String {
-        val post = try { JSONObject(postJson).optJSONObject("post_view")?.optJSONObject("post") } catch (_: Exception) { null } ?: return ""
+        val postView = try { JSONObject(postJson).optJSONObject("post_view") } catch (_: Exception) { null } ?: return ""
+        val post = postView.optJSONObject("post") ?: return ""
         val sb = StringBuilder()
+        val postAuthor = postView.optJSONObject("creator")?.optString("name")?.trim().orEmpty()
+        if (postAuthor.isNotEmpty()) sb.append("<p>Posted by ").append(esc(postAuthor)).append("</p>")
         val body = post.optString("body").trim()
-        if (body.isNotEmpty()) sb.append("<h2>Post</h2>").append(paras(body))
+        if (post.optBoolean("removed")) sb.append("<p>[removed]</p>")
+        else if (post.optBoolean("deleted")) sb.append("<p>[deleted]</p>")
+        else if (body.isNotEmpty()) sb.append("<h2>Post</h2>").append(paras(body))
         val comments = mutableListOf<Pair<String, Comment>>()
-        try {
-            val arr = JSONObject(commentsJson).optJSONArray("comments")
-            if (arr != null) for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val c = o.optJSONObject("comment") ?: continue
-                val text = c.optString("content").trim()
-                if (text.isEmpty() || c.optBoolean("deleted") || c.optBoolean("removed")) continue
-                val path = c.optString("path", "0")
-                val author = o.optJSONObject("creator")?.optString("name")?.ifBlank { "Unknown" } ?: "Unknown"
-                comments += path to Comment(author, text, path.split(".").size - 2)
+        // Fail closed: an unparseable comments payload yields "" so the
+        // caller falls back instead of reading a post-only page as a thread.
+        val arr = try { JSONObject(commentsJson).optJSONArray("comments") } catch (_: Exception) { null } ?: return ""
+        val postHost = lemmyHostOf(post.optString("ap_id"))
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val c = o.optJSONObject("comment") ?: continue
+            val text = c.optString("content").trim()
+            val shown = when { c.optBoolean("removed") -> "[removed]"; c.optBoolean("deleted") -> "[deleted]"; text.isEmpty() -> continue; else -> text }
+            val path = c.optString("path", "0")
+            val creator = o.optJSONObject("creator")
+            val cname = creator?.optString("display_name")?.ifBlank { creator.optString("name") }?.trim().orEmpty()
+            val actorHost = lemmyHostOf(creator?.optString("actor_id") ?: "")
+            val author = when {
+                cname.isEmpty() -> "[deleted]"
+                actorHost.isNotEmpty() && postHost.isNotEmpty() && actorHost != postHost -> "$cname@$actorHost"
+                else -> cname
             }
-        } catch (_: Exception) {}
+            comments += path to Comment(author, shown, path.split(".").size - 2)
+        }
         val ordered = lemmyOrder(comments).take(MAX_COMMENTS)
         if (ordered.isNotEmpty()) {
             sb.append("<h2>Comments</h2>")
