@@ -54,6 +54,17 @@ class AndroidAuthorityPromoTest {
         assertClean(FullText.stripAndroidAuthorityPromoText(text, url))
     }
 
+    @Test fun documentStripKeepsChartImage() {
+        // The promo container also wraps a real chart: removing the promo
+        // heading/body must not take the image (or its alt text) with it.
+        val doc = org.jsoup.Jsoup.parse(html)
+        FullText.stripAndroidAuthorityPromo(doc)
+        val img = doc.select("img").single()
+        assertTrue(img.attr("alt") == "OnePlus comparison chart")
+        assertTrue(img.attr("src") == "/comparison.png")
+        assertClean(doc.text())
+    }
+
     @Test fun promoTextStripIsHostScoped() {
         val text = "Don’t want to miss the best from Android Authority?"
         assertTrue(FullText.stripAndroidAuthorityPromoText(text, "https://example.com/story") == text)
