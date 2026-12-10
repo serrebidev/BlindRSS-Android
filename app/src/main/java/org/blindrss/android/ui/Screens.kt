@@ -32,6 +32,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -507,7 +508,7 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 // emitted, the stored value is unknown. Assuming true here
                 // flashed the structured reader (and its parse) for users
                 // who stored it off.
-                val rStructured by vm.repo.settings.readerStructured.collectAsState<Boolean?>(null)
+                val rStructured by vm.repo.settings.readerStructured.map { it as Boolean? }.collectAsState(null)
                 val presentation = remember(rBullets, rQuotes, rLinks, rAlt) { FullText.Presentation(rBullets, rQuotes, rLinks, rAlt) }
                 // Structured parse off the main thread. null state = still
                 // parsing; a null parts list = fell back to the plain reader.
