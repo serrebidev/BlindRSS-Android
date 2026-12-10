@@ -244,6 +244,7 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
             } }
         "sync" -> { val interval by s.syncInterval.collectAsState(60); val wifi by s.wifiOnly.collectAsState(false)
             val onStart by s.refreshOnStart.collectAsState(false); val notify by s.notifyNew.collectAsState(true); val keep by s.maxPerFeed.collectAsState(0)
+            val notifyMode by s.notifyMode.collectAsState("COUNT"); val notifyCap by s.notifyCap.collectAsState(5)
             val chime by s.refreshChime.collectAsState(true); val uaPreset by s.feedUaPreset.collectAsState("BLINDRSS")
             var cookies by remember { mutableStateOf("") }; var cookiesLoaded by remember { mutableStateOf(false) }
             LaunchedEffect(Unit) { try { cookies = s.siteCookies() } catch (_: Exception) {}; cookiesLoaded = true }
@@ -290,6 +291,10 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                 item { SwitchRow(stringResource(R.string.new_articles), notify, "Mute single feeds from a feed's actions.") { on -> scope.launch { s.setNotify(on) }
                     if (on && android.os.Build.VERSION.SDK_INT >= 33 && ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
                         perm.launch(android.Manifest.permission.POST_NOTIFICATIONS) } }
+                item { Choices("New article notifications", listOf("COUNT" to "Count only", "INDIVIDUAL" to "Each article, title and source"), notifyMode) { scope.launch { s.setNotifyMode(it) } }
+                    if (notifyMode == "INDIVIDUAL") {
+                        Choices("Most individual notifications per refresh", listOf(1, 3, 5, 10, 20).map { it to "$it" }, notifyCap) { scope.launch { s.setNotifyCap(it) } }
+                        Note("Individual notifications show article titles and feed names. Articles beyond the limit are gathered into one summary notification.") } }
                 item { Status(status) }
             } }
         "playback" -> { val speed by s.playbackSpeed.collectAsState(1f); val silence by s.skipSilence.collectAsState(true); val sponsor by s.sponsorBlock.collectAsState(true); val catDl by s.categoryDownloads.collectAsState(false); val seekMs by s.seekIntervalMs.collectAsState(10_000L)

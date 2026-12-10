@@ -64,6 +64,9 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     // Unread, newer than since, not yet tried for offline text (no __fulltext or __fulltext_none label), no media.
     @Query("SELECT * FROM articles WHERE isRead = 0 AND url != '' AND mediaUrl IS NULL AND date > :since AND instr(labels, '__fulltext') = 0 ORDER BY date DESC LIMIT :n") suspend fun offlineCandidates(n: Int, since: Long): List<ArticleEntity>
     @Query("UPDATE articles SET content = :content, labels = :labels WHERE id = :id") suspend fun setContent(id: String, content: String, labels: String)
+    // Media-only update (Sky podcast resolution backfill): read/favorite/labels untouched.
+    @Query("UPDATE articles SET mediaUrl = :mediaUrl, mediaType = :mediaType WHERE id = :id") suspend fun setMedia(id: String, mediaUrl: String?, mediaType: String?)
+    @Query("SELECT id FROM articles WHERE id IN (:ids)") suspend fun existingIds(ids: List<String>): List<String>
     @Query("SELECT COUNT(*) FROM articles WHERE isRead = 0") fun unreadCount(): Flow<Int>
     @Query("SELECT COUNT(*) FROM articles WHERE feedId = :feedId") suspend fun countByFeed(feedId: Long): Int
     // Full rows (content included) for Smart Folder evaluation in Kotlin on

@@ -68,6 +68,13 @@ class SettingsStore(private val ctx: Context) {
     val playbackSpeed: Flow<Float> = ctx.ds.data.map { it[PLAYBACK_SPEED] ?: 1f }
     val syncInterval: Flow<Int> = ctx.ds.data.map { it[SYNC_INTERVAL_MIN] ?: 60 }
     val notifyNew: Flow<Boolean> = ctx.ds.data.map { it[NOTIFY_NEW] ?: true }
+    // New-article notification style: COUNT (default, one summary, no titles
+    // on the lock screen) or INDIVIDUAL (optional per-article title+source,
+    // capped per refresh with an overflow summary).
+    val notifyMode: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("notify_mode")] ?: "COUNT" }
+    suspend fun setNotifyMode(v: String) { ctx.ds.edit { it[stringPreferencesKey("notify_mode")] = if (v == "INDIVIDUAL") "INDIVIDUAL" else "COUNT" } }
+    val notifyCap: Flow<Int> = ctx.ds.data.map { it[intPreferencesKey("notify_cap")] ?: 5 }
+    suspend fun setNotifyCap(v: Int) { ctx.ds.edit { it[intPreferencesKey("notify_cap")] = v.coerceIn(1, 50) } }
     suspend fun secret(): String = ctx.ds.data.map { it[SECRET] ?: "" }.first().let { if (it.isEmpty()) "" else decrypt(it) }
     suspend fun refreshToken(): String = ctx.ds.data.map { it[REFRESH_TOKEN] ?: "" }.first().let { if (it.isEmpty()) "" else decrypt(it) }
     suspend fun appId(): String = ctx.ds.data.map { it[APP_ID] ?: "" }.first()
