@@ -265,6 +265,15 @@ object ArchiveRecovery {
             if (REL.find(tag.value)?.groupValues?.get(1)?.trim()?.lowercase() == "self") HREF.find(tag.value)?.let { add(it.groupValues[1]) } }
         return found
     }
+    // Lineage learned from a hosted feed's live document during provider
+    // sync. Hosted sync never refreshes the document itself (the provider
+    // owns the articles), so without this the only lineage a hosted podcast
+    // ever learns is whatever old snapshots happen to name. The subscribed
+    // address must pass the same automatic-scan gate first: a tokenized or
+    // private address is never fetched on a schedule (the desktop hosted
+    // path gates the same way), and lineageUrls gates every target it names.
+    fun hostedLineageUrls(xml: String, source: String): List<String> =
+        if (safeForAutomatic(source)) lineageUrls(xml, source) else emptyList()
     // Known lineage plus newly found addresses: deduplicated, never the
     // subscribed address itself, privacy-gated, bounded. When full, newly
     // found addresses replace the tail of the known list, so a full list can
