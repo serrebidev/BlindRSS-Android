@@ -97,8 +97,9 @@ fun notifyNew(ctx: Context, count: Int) {
 // Individual mode posts up to cap notifications carrying the article
 // title and its source feed (VISIBILITY_PRIVATE keeps those titles off a
 // secure lock screen), plus one group summary covering the overflow.
-// A summary-only group is posted whenever there is an overflow or more
-// than one individual child, which Android requires to group children.
+// An overflow summary is posted only when some articles were capped
+// out; with no overflow there is nothing extra to report, so no
+// summary notification is posted alongside the individual children.
 fun postNewArticleNotifications(ctx: Context, items: List<NotifyItem>, individual: Boolean, cap: Int) {
     val plan = NotifyPlanner.plan(items, if (individual) cap else 0)
     if (plan.total == 0) return
@@ -117,8 +118,8 @@ fun postNewArticleNotifications(ctx: Context, items: List<NotifyItem>, individua
             .build()
         try { nm.notify(item.id, INDIVIDUAL_NOTIFICATION_ID, n) } catch (_: SecurityException) {}
     }
-    if (plan.overflow > 0 || plan.individual.size > 1) {
-        val text = if (plan.overflow > 0) "${summaryText(plan.total)}: ${plan.individual.size} shown, ${plan.overflow} more" else summaryText(plan.total)
+    if (plan.overflow > 0) {
+        val text = "${summaryText(plan.total)}: ${plan.individual.size} shown, ${plan.overflow} more"
         val inbox = NotificationCompat.InboxStyle()
         plan.individual.forEach { inbox.addLine("${it.title.ifBlank { "New article" }} (${it.feedTitle})") }
         if (plan.overflow > 0) inbox.addLine(summaryText(plan.overflow) + " more")

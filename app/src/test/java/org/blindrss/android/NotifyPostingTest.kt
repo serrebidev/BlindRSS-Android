@@ -3,7 +3,6 @@ package org.blindrss.android
 import android.app.Notification
 import android.app.NotificationManager
 import androidx.core.app.NotificationCompat
-import org.blindrss.android.sync.INDIVIDUAL_NOTIFICATION_ID
 import org.blindrss.android.sync.NotifyItem
 import org.blindrss.android.sync.SUMMARY_NOTIFICATION_ID
 import org.blindrss.android.sync.postNewArticleNotifications
@@ -51,6 +50,10 @@ class NotifyPostingTest {
         assertEquals(3, posted.size)
         assertEquals(setOf("article-5", "article-4"), posted.map { it.tag }.filterNotNull().toSet())
         val summary = posted.first { it.id == SUMMARY_NOTIFICATION_ID }
+        // On API 20+ (minSdk 26, test sdk 35) setGroupSummary(true) sets the
+        // FLAG_GROUP_SUMMARY flag, not the legacy NotificationCompatExtras
+        // extras key (written only below API 20); isGroupSummary is the
+        // documented accessor for exactly this value.
         assertTrue(NotificationCompat.isGroupSummary(summary.notification))
         assertEquals("5 new articles: 2 shown, 3 more",
             summary.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
@@ -71,7 +74,10 @@ class NotifyPostingTest {
     @Test fun eachArticleTapIntentIsDistinct() {
         val ctx = RuntimeEnvironment.getApplication()
         postNewArticleNotifications(ctx, items(3), individual = true, cap = 3)
-        val articles = posted().filter { it.id == INDIVIDUAL_NOTIFICATION_ID }
+        val articles = posted()
+        // No overflow, so no summary: exactly the 3 individual children.
+        assertEquals(3, articles.size)
+        assertTrue(articles.none { it.id == SUMMARY_NOTIFICATION_ID })
         val intents = articles.map { shadowOf(it.notification.contentIntent).savedIntent }
         assertEquals(3, intents.map { it.dataString }.toSet().size)
         assertEquals(setOf("article-3", "article-2", "article-1"),
