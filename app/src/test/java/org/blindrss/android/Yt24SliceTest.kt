@@ -145,7 +145,7 @@ class Yt24SliceTest {
         assertEquals(1, ChapterLogic.prevIndex(starts, 65_000))
         assertEquals(0, ChapterLogic.prevIndex(starts, 61_000)) // within 3 s grace: restart current chapter
         assertEquals(0, ChapterLogic.prevIndex(starts, 1_000))
-        assertEquals(60_000L, ChapterLogic.clampSeek(999_000, 180_000))
+        assertEquals(180_000L, ChapterLogic.clampSeek(999_000, 180_000))
         assertEquals(999_000L, ChapterLogic.clampSeek(999_000, 0)) // unknown duration keeps
         assertEquals(listOf(0L to "A", 60_000L to "B"), ChapterLogic.normalize(listOf(60_000L to "B", 0L to "A", 999_000L to "Beyond"), 300_000))
     }

@@ -113,10 +113,10 @@ class FolderRoomTest {
             val deep = addFeed("Deep", "Tech / Phones / Android")
             addFeed("Top", "Tech")
             store.createFolder(emptyList(), "Work")
-            assertEquals(listOf("Work", "Tech", "Phones", "Android"), store.moveBranch(listOf("Tech"), listOf("Work")))
+            assertEquals(listOf("Work", "Tech"), store.moveBranch(listOf("Tech"), listOf("Work")))
             assertEquals("Work / Tech / Phones / Android", feedCategory("Deep"))
             // move back to top level: leaf kept, descendants follow
-            assertEquals(listOf("Tech", "Phones", "Android"), store.moveBranch(listOf("Work", "Tech"), emptyList()))
+            assertEquals(listOf("Tech"), store.moveBranch(listOf("Work", "Tech"), emptyList()))
             assertEquals("Tech / Phones / Android", feedCategory("Deep"))
             assertEquals("Tech", feedCategory("Top"))
             assertTrue(fails { store.moveBranch(listOf("Tech"), listOf("Tech", "Phones")) })

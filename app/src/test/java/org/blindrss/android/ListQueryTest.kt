@@ -95,7 +95,7 @@ class ListQueryTest {
         )
         assertEquals(listOf("mp3-unread", "yt-unread"),
             runQuery(items, read = ReadFilter.UNREAD, media = MediaFilter.WITH_MEDIA).sorted())
-        assertEquals(listOf("plain-unread", "blank-media"),
+        assertEquals(listOf("blank-media", "plain-unread"),
             runQuery(items, read = ReadFilter.UNREAD, media = MediaFilter.WITHOUT_MEDIA).sorted())
         assertEquals(listOf("mp3-read"), runQuery(items, read = ReadFilter.READ, media = MediaFilter.WITH_MEDIA))
     }
@@ -120,7 +120,7 @@ class ListQueryTest {
         assertEquals(listOf(listOf("1", "2"), listOf("3")), chunkIds(listOf("1", "2", "3"), 2))
         val mixed = listOf(art("r1", isRead = true, isFavorite = true), art("u1"), art("u2", isFavorite = true))
         assertEquals(listOf("u1", "u2"), idsNeedingReadChange(mixed, true))
-        assertEquals(listOf("r1"), idsNeedingFavoriteChange(mixed, false))
+        assertEquals(listOf("r1", "u2"), idsNeedingFavoriteChange(mixed, false))
         assertTrue(idsNeedingReadChange(emptyList(), true).isEmpty())
     }
 

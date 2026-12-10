@@ -34,8 +34,8 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE isFavorite = 1 ORDER BY date DESC, id") fun observeFavorites(): Flow<List<ArticleEntity>>
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE mediaUrl IS NOT NULL AND mediaUrl != '' ORDER BY date DESC, id") fun observePodcasts(): Flow<List<ArticleEntity>>
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE feedId = :feedId ORDER BY date DESC, id") fun observeByFeed(feedId: Long): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\' OR content LIKE '%' || :q || '%' ESCAPE '\' OR description LIKE '%' || :q || '%' ESCAPE '\' ORDER BY date DESC, id") fun search(q: String): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\' ORDER BY date DESC, id") fun searchTitles(q: String): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\\' OR content LIKE '%' || :q || '%' ESCAPE '\\' OR description LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY date DESC, id") fun search(q: String): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\\' ORDER BY date DESC, id") fun searchTitles(q: String): Flow<List<ArticleEntity>>
     // Age retention: drop non-favorites older than the cutoff. Recovered
     // archive episodes (__archive) are exempt: recovery exists precisely to
     // keep episodes older than the window, and trimming them straight back

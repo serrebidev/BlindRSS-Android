@@ -82,7 +82,7 @@ class Round3PortTest {
         assertEquals("ya29.x", tokens!!.accessToken); assertEquals("1//y", tokens.refreshToken)
     }
     @Test fun browseParsing() {
-        val json = """{"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"vid1","title":{"runs":[{"text":"A video"}]},"shortBylineText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]}}}]}}]}}}"""
+        val json = """{"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"abcdefghijk","title":{"runs":[{"text":"A video"}]},"shortBylineText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]}}}]}}]}}}"""
         val out = YouTubeAccount.parseBrowse(json)
         assertEquals(1, out.size); assertEquals("A video", out[0].title)
         assertEquals("https://www.youtube.com/channel/UCchan", out[0].channelUrl)

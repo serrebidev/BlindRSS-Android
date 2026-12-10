@@ -63,7 +63,7 @@ object OpmlTree {
         val out = mutableListOf<Opml.Entry>()
         fun walk(node: Node, path: List<String>) {
             val here = FolderPath.clean(path + node.title)
-            node.xmlUrl?.let { url -> out += Opml.Entry(node.title, url, FolderPath.encode(here)) }
+            node.xmlUrl?.let { url -> out += Opml.Entry(node.title, url, FolderPath.encode(path)) }
             node.children.forEach { walk(it, here) }
         }
         root.children.forEach { walk(it, emptyList()) }

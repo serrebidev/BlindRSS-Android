@@ -3,6 +3,7 @@ package org.blindrss.android
 import android.app.Notification
 import android.app.NotificationManager
 import androidx.core.app.NotificationCompat
+import org.blindrss.android.sync.INDIVIDUAL_NOTIFICATION_ID
 import org.blindrss.android.sync.NotifyItem
 import org.blindrss.android.sync.SUMMARY_NOTIFICATION_ID
 import org.blindrss.android.sync.postNewArticleNotifications
@@ -50,7 +51,7 @@ class NotifyPostingTest {
         assertEquals(3, posted.size)
         assertEquals(setOf("article-5", "article-4"), posted.map { it.tag }.filterNotNull().toSet())
         val summary = posted.first { it.id == SUMMARY_NOTIFICATION_ID }
-        assertTrue(summary.notification.extras.getBoolean(androidx.core.app.NotificationCompatExtras.EXTRA_GROUP_SUMMARY))
+        assertTrue(NotificationCompat.isGroupSummary(summary.notification))
         assertEquals("5 new articles: 2 shown, 3 more",
             summary.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
     }
@@ -70,11 +71,12 @@ class NotifyPostingTest {
     @Test fun eachArticleTapIntentIsDistinct() {
         val ctx = RuntimeEnvironment.getApplication()
         postNewArticleNotifications(ctx, items(3), individual = true, cap = 3)
-        val intents = posted().map { shadowOf(it.notification.contentIntent).savedIntent }
+        val articles = posted().filter { it.id == INDIVIDUAL_NOTIFICATION_ID }
+        val intents = articles.map { shadowOf(it.notification.contentIntent).savedIntent }
         assertEquals(3, intents.map { it.dataString }.toSet().size)
         assertEquals(setOf("article-3", "article-2", "article-1"),
             intents.map { it.getStringExtra(org.blindrss.android.sync.EXTRA_OPEN_ARTICLE) }.toSet())
-        val codes = posted().map { shadowOf(it.notification.contentIntent).requestCode }
+        val codes = articles.map { shadowOf(it.notification.contentIntent).requestCode }
         assertEquals(3, codes.toSet().size)
         assertNotEquals(codes[0], codes[1])
     }

@@ -128,7 +128,7 @@ object EmbeddedChapters {
     private fun parseChpl(b: ByteArray, from: Int, to: Int): List<Pair<Long, String>> {
         // version/flags(4) + reserved(4) + count(8); each chapter:
         // startTime u64 in 100-ns units, title length u8, title bytes.
-        var p = from + 16
+        var p = from + 8
         if (p > to) return emptyList()
         val count = if (to - p >= 8) uint64(b, p) else 0L
         p += 8

@@ -127,14 +127,15 @@ object FolderTree {
     // folders in reading order. Keys are the encoded path / "feed-<id>".
     fun flattenVisible(nodes: List<FolderNode>, expanded: Set<String>): List<Any> {
         val out = mutableListOf<Any>()
-        fun walk(node: FolderNode) {
+        fun walk(node: FolderNode, ancestorOpen: Boolean) {
             out += node
-            if (node.encoded in expanded) {
+            val open = ancestorOpen || node.encoded in expanded
+            if (open) {
                 node.directFeeds.forEach { out += it }
-                node.children.forEach { walk(it) }
+                node.children.forEach { walk(it, open) }
             }
         }
-        nodes.forEach { walk(it) }
+        nodes.forEach { walk(it, false) }
         return out
     }
 }
