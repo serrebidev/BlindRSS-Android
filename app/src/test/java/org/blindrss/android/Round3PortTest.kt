@@ -82,9 +82,13 @@ class Round3PortTest {
         assertEquals("ya29.x", tokens!!.accessToken); assertEquals("1//y", tokens.refreshToken)
     }
     @Test fun browseParsing() {
-        val json = """{"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"abcdefghijk","title":{"runs":[{"text":"A video"}]},"shortBylineText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UCchan"}}}]}}}]}}]}}}"""
+        // Real-shaped IDs: production rightly requires an 11-character video
+        // id (YouTubeAccountSync.isVideoId) and a UC channel id.
+        val videoId = "dQw4w9WgXcQ"
+        val channelId = "UC" + "a".repeat(22)
+        val json = """{"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"$videoId","title":{"runs":[{"text":"A video"}]},"shortBylineText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"$channelId"}}}]}}}]}}]}}}"""
         val out = YouTubeAccount.parseBrowse(json)
         assertEquals(1, out.size); assertEquals("A video", out[0].title)
-        assertEquals("https://www.youtube.com/channel/UCchan", out[0].channelUrl)
+        assertEquals("https://www.youtube.com/channel/$channelId", out[0].channelUrl)
     }
 }

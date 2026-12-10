@@ -126,24 +126,33 @@ object EmbeddedChapters {
     }
 
     private fun parseChpl(b: ByteArray, from: Int, to: Int): List<Pair<Long, String>> {
-        // version/flags(4) + reserved(4) + count(8); each chapter:
-        // startTime u64 in 100-ns units, title length u8, title bytes.
-        var p = from + 8
-        if (p > to) return emptyList()
-        val count = if (to - p >= 8) uint64(b, p) else 0L
-        p += 8
-        val out = mutableListOf<Pair<Long, String>>()
-        var i = 0L
-        while (i < count && p + 9 <= to && out.size < 500) {
-            val startMs = uint64(b, p) / 10_000L
-            val len = b[p + 8].toInt() and 0xFF
-            val titleStart = p + 9; val titleEnd = minOf(to, titleStart + len)
-            val title = String(b, titleStart, (titleEnd - titleStart).coerceAtLeast(0), Charsets.UTF_8)
-                .trimEnd('\u0000').trim()
-            out += startMs to title.ifBlank { "Chapter ${out.size + 1}" }
-            p = titleEnd; i++
+        // Real Nero chpl layout (Media3 BoxParser.parseChpl, mutagen, TagLib):
+        // version(1) + flags(3) + reserved(1), chapter count int32, then per
+        // chapter startTime u64 in 100-ns units, title length u8, UTF-8 title.
+        // A u64-count variant after 8 header bytes is accepted only when the
+        // spec layout does not parse exactly to the end of the box.
+        fun entries(count: Long, start: Int): Pair<List<Pair<Long, String>>, Int>? {
+            if (count < 0 || count > 500 || start > to) return null
+            var p = start
+            val out = mutableListOf<Pair<Long, String>>()
+            var i = 0L
+            while (i < count) {
+                if (p + 9 > to) return null
+                val startMs = uint64(b, p) / 10_000L
+                val len = b[p + 8].toInt() and 0xFF
+                val titleStart = p + 9; val titleEnd = titleStart + len
+                if (titleEnd > to) return null
+                val title = String(b, titleStart, len, Charsets.UTF_8).trimEnd('\u0000').trim()
+                out += startMs to title.ifBlank { "Chapter ${out.size + 1}" }
+                p = titleEnd; i++
+            }
+            return out to p
         }
-        return out
+        val spec = if (from + 9 <= to) entries(uint32(b, from + 5), from + 9) else null
+        if (spec != null && spec.second == to) return spec.first
+        val wide = if (from + 16 <= to) entries(uint64(b, from + 8), from + 16) else null
+        if (wide != null && wide.second == to) return wide.first
+        return (spec ?: wide)?.first.orEmpty()
     }
 
     // ---- Bounded fetch helpers (blocking; call on Dispatchers.IO) ----

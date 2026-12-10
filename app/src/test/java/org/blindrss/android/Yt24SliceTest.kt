@@ -125,7 +125,10 @@ class Yt24SliceTest {
     private fun box(type: String, body: ByteArray): ByteArray = u32(8 + body.size) + type.toByteArray() + body
 
     @Test fun mp4ChplInsideMoovUdta() {
-        val chplBody = ByteArray(4) + u32(1) + u64(2) +
+        // Real Nero chpl layout (Media3 BoxParser.parseChpl): version(1) +
+        // flags(3) + reserved(1), chapter count int32, then u64 start in
+        // 100-ns units, u8 title length, title.
+        val chplBody = byteArrayOf(1, 0, 0, 0, 0) + u32(2) +
             u64(0) + byteArrayOf(5) + "Intro".toByteArray() +
             u64(95_500L * 10_000) + byteArrayOf(4) + "Main".toByteArray()
         val bytes = box("moov", box("udta", box("chpl", chplBody)))
@@ -145,7 +148,7 @@ class Yt24SliceTest {
         assertEquals(1, ChapterLogic.prevIndex(starts, 65_000))
         assertEquals(0, ChapterLogic.prevIndex(starts, 61_000)) // within 3 s grace: restart current chapter
         assertEquals(0, ChapterLogic.prevIndex(starts, 1_000))
-        assertEquals(180_000L, ChapterLogic.clampSeek(999_000, 180_000))
+        assertEquals(180_000L, ChapterLogic.clampSeek(999_000, 180_000)) // clamped to duration
         assertEquals(999_000L, ChapterLogic.clampSeek(999_000, 0)) // unknown duration keeps
         assertEquals(listOf(0L to "A", 60_000L to "B"), ChapterLogic.normalize(listOf(60_000L to "B", 0L to "A", 999_000L to "Beyond"), 300_000))
     }
