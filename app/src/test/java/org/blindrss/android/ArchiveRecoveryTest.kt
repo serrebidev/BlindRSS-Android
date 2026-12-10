@@ -176,4 +176,96 @@ class ArchiveRecoveryTest {
         while (true) { val batch = ArchiveRecovery.batch(snaps, cursor, 6); if (batch.isEmpty()) break; cursor = batch.last().timestamp; rounds++ }
         assertEquals(2, rounds); assertEquals(snaps.last().timestamp, cursor)
     }
+
+    // --- 0.17.1 audit fixes ---
+
+    @Test fun cookieCheckFailsClosedAndStripsArchiveRedirects() {
+        val cookies = "cf_clearance=abc"
+        // Trailing-dot archive host, unparseable and hostless addresses: no Cookie.
+        assertEquals(listOf("User-Agent" to "UA"), FetchIdentity.requestHeaders("https://web.archive.org./web/1id_/https://s/f", "UA", cookies))
+        assertEquals(listOf("User-Agent" to "UA"), FetchIdentity.requestHeaders("https://web.archive.org/web/1id_/https://s/a b", "UA", cookies))
+        assertEquals(listOf("User-Agent" to "UA"), FetchIdentity.requestHeaders("::not a url::", "UA", cookies))
+        assertTrue(FetchIdentity.isArchiveHostName("WEB.Archive.org."))
+        assertFalse(FetchIdentity.isArchiveHostName("notarchive.org"))
+        // The interceptor, which sees every redirect hop.
+        val toArchive = okhttp3.Request.Builder().url("https://web.archive.org/web/1/x").header("Cookie", cookies).header("Authorization", "Bearer t").header("User-Agent", "UA").build()
+        val stripped = FetchIdentity.stripArchiveCredentials(toArchive)
+        assertNull(stripped.header("Cookie")); assertNull(stripped.header("Authorization")); assertEquals("UA", stripped.header("User-Agent"))
+        val site = okhttp3.Request.Builder().url("https://show.example/feed").header("Cookie", cookies).build()
+        assertEquals(cookies, FetchIdentity.stripArchiveCredentials(site).header("Cookie"))
+    }
+
+    @Test fun providerCredentialsNeverCrossHosts() {
+        val origin = okhttp3.Request.Builder().url("https://rss.example/v1/entries").build().url
+        val same = okhttp3.Request.Builder().url("https://rss.example/v1/other").header("X-Auth-Token", "k").header("Cookie", "c").build()
+        assertEquals("k", FetchIdentity.stripCrossHostCredentials(origin, same).header("X-Auth-Token"))
+        assertEquals("c", FetchIdentity.stripCrossHostCredentials(origin, same).header("Cookie"))
+        val other = okhttp3.Request.Builder().url("https://evil.example/x").header("X-Auth-Token", "k").header("Cookie", "c").header("Authorization", "a").build()
+        val out = FetchIdentity.stripCrossHostCredentials(origin, other)
+        assertNull(out.header("X-Auth-Token")); assertNull(out.header("Cookie")); assertNull(out.header("Authorization"))
+    }
+
+    @Test fun syncNeverAdoptsOrDuplicatesRecoveredRows() {
+        val arc = row("arc", "https://s/1", "https://cdn/1.mp3", "__archive,__no_notify")
+        // byId hit on a recovered row: skipped, server state not written.
+        assertEquals(ArchiveRecovery.SyncMatch.Skip("arc"), ArchiveRecovery.syncMatch(arc, "https://s/1", "https://cdn/1.mp3", emptyList()))
+        val plain = row("p", "https://s/1", "https://cdn/1.mp3")
+        assertEquals(ArchiveRecovery.SyncMatch.Adopt(plain), ArchiveRecovery.syncMatch(plain, "", null, emptyList()))
+        // Only match is a recovered row (by enclosure, or by unique link): skip, no unread duplicate.
+        assertEquals(ArchiveRecovery.SyncMatch.Skip("arc"), ArchiveRecovery.syncMatch(null, "https://other/x", "https://cdn/1.mp3", listOf(arc)))
+        assertEquals(ArchiveRecovery.SyncMatch.Skip("arc"), ArchiveRecovery.syncMatch(null, "https://s/1", null, listOf(arc)))
+        // Same unique link but a different enclosure: a different episode, insert.
+        assertEquals(ArchiveRecovery.SyncMatch.Insert, ArchiveRecovery.syncMatch(null, "https://s/1", "https://cdn/2.mp3", listOf(arc)))
+        // A normal local row still wins over the recovered one.
+        val local = row("l", "https://s/l", "https://cdn/1.mp3")
+        assertEquals(ArchiveRecovery.SyncMatch.Adopt(local), ArchiveRecovery.syncMatch(null, "https://s/l", "https://cdn/1.mp3", listOf(arc, local)))
+        assertEquals(ArchiveRecovery.SyncMatch.Insert, ArchiveRecovery.syncMatch(null, "https://s/n", "https://cdn/n.mp3", listOf(arc)))
+    }
+
+    @Test fun enclosureAdoptionRequiresAUniqueRow() {
+        val dupA = row("a", "https://s/a", "https://cdn/1.mp3"); val dupB = row("b", "https://s/b", "https://cdn/1.mp3")
+        assertNull(ArchiveRecovery.adoptionTarget("https://s/x", "https://cdn/1.mp3", listOf(dupA, dupB)))
+        assertEquals("b", ArchiveRecovery.adoptionTarget("https://s/b", "https://cdn/1.mp3", listOf(dupA, dupB))?.id)
+        assertEquals("a", ArchiveRecovery.adoptionTarget("https://s/x", "https://cdn/1.mp3", listOf(dupA))?.id)
+    }
+
+    @Test fun deadSnapshotsAreSkippedTransientOnesPause() {
+        assertTrue(ArchiveRecovery.skippableSnapshotFailure(org.blindrss.android.feed.HttpStatusException(404, "gone")))
+        assertTrue(ArchiveRecovery.skippableSnapshotFailure(org.blindrss.android.feed.HttpStatusException(410, "gone")))
+        assertTrue(ArchiveRecovery.skippableSnapshotFailure(IllegalArgumentException("bad url")))
+        assertFalse(ArchiveRecovery.skippableSnapshotFailure(org.blindrss.android.feed.HttpStatusException(503, "busy")))
+        assertFalse(ArchiveRecovery.skippableSnapshotFailure(org.blindrss.android.feed.HttpStatusException(429, "slow")))
+        assertFalse(ArchiveRecovery.skippableSnapshotFailure(java.net.SocketTimeoutException()))
+    }
+
+    @Test fun privateEncodedAndSemicolonAddressesAreNotScannedAutomatically() {
+        for (u in listOf("http://192.168.1.5/feed.xml", "http://127.0.0.1/f", "http://169.254.169.254/latest", "http://10.0.0.2/f",
+                "http://172.20.0.1/f", "http://[::1]/f", "http://nas.local/f", "http://nas.local./f", "http://localhost/f", "http://intranet/f",
+                "http://2130706433/f", "http://0x7f.0.0.1/f",
+                "https://s.example/f?%74oken=abc", "https://s.example/f?api%5fkey=1", "https://s.example/f?a=1;token=abc",
+                "https://s.example/f?sessionid=1", "https://s.example/f?hmac=1", "https://s.example/f?apiKey=1", "https://s.example/f?X-Amz-Signature=1"))
+            assertFalse(u, ArchiveRecovery.safeForAutomatic(u))
+        for (u in listOf("https://feeds.example.com/show.xml", "http://93.184.216.34/feed.xml", "https://feeds.example.com./show.xml",
+                "https://s.example/monkey/feed.xml", "https://s.example/f?keyword=news", "https://s.example/f?author=me&format=rss",
+                "https://www.youtube.com/feeds/videos.xml?channel_id=UC123"))
+            assertTrue(u, ArchiveRecovery.safeForAutomatic(u))
+    }
+
+    @Test fun sameTimestampSnapshotsCollapseToOne() {
+        val rows = WaybackArchive.snapshots("[[\"timestamp\",\"original\"],[\"20230101000000\",\"https://s/a\"],[\"20230101000000\",\"https://s/b\"],[\"20230102000000\",\"https://s/a\"]]")
+        assertEquals(listOf("20230101000000", "20230102000000"), rows.map { it.timestamp })
+        assertEquals("https://web.archive.org/web/20230101000000id_/https://s/a", rows.first().url)
+    }
+
+    @Test fun lineageIsCappedAndAFullListStillLearns() {
+        val cur = "https://cur.example/feed.xml"
+        val xml = (1..40).joinToString("") { "<itunes:new-feed-url>https://h$it.example/f</itunes:new-feed-url>" }
+        assertEquals(ArchiveRecovery.MAX_LINEAGE, ArchiveRecovery.lineageUrls(xml, cur).size)
+        val full = (1..ArchiveRecovery.MAX_LINEAGE).map { "https://k$it.example/f" }
+        val merged = ArchiveRecovery.mergeLineage(cur, full, listOf("https://better.example/f"))
+        assertEquals(ArchiveRecovery.MAX_LINEAGE, merged.size)
+        assertEquals("https://better.example/f", merged.last())
+        assertEquals(full.dropLast(1), merged.dropLast(1))
+        assertEquals(full, ArchiveRecovery.mergeLineage(cur, full, full))
+    }
 }

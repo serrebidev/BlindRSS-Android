@@ -42,7 +42,7 @@ class Repository(val ctx: Context) {
     private suspend fun fetchFeed(url: String, ifChanged: Boolean = true, archive: Boolean = false): String? = withContext(Dispatchers.IO) {
         val (ua, cookies) = identity()
         http.newCall(Request.Builder().url(url).identity(url, ua, cookies, archive).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r ->
-            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url")
+            if (!r.isSuccessful) throw HttpStatusException(r.code, "HTTP ${r.code} for $url")
             if (ifChanged && r.networkResponse?.code == 304) null else r.body?.let { b -> decode(b.bytes(), b.contentType()?.charset()) } ?: "" }
     }
     suspend fun resolveFeedUrl(input: String): String {
@@ -274,12 +274,16 @@ class Repository(val ctx: Context) {
         var added = 0; var cursor = state.cursor; var checked = 0; var failure: String? = null
         val found = mutableListOf<String>()
         for (snap in ArchiveRecovery.batch(snapshots, state.cursor, limit)) {
+            // A snapshot gone for good (404/410, or an address OkHttp refuses)
+            // is skipped and the cursor advances; transient failures pause.
+            val xml = try { fetchArchive(snap.url) } catch (e: Exception) {
+                if (ArchiveRecovery.skippableSnapshotFailure(e)) { cursor = snap.timestamp; checked++; continue }
+                failure = e.message ?: e.javaClass.simpleName; break }
             try {
-                val xml = fetchArchive(snap.url)
                 // A snapshot that is not a feed is skipped, not retried forever.
                 val parsed = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
                 if (parsed != null) {
-                    found += ArchiveRecovery.lineageUrls(xml, address)
+                    if (found.size < ArchiveRecovery.MAX_LINEAGE) found += ArchiveRecovery.lineageUrls(xml, address).take(ArchiveRecovery.MAX_LINEAGE - found.size)
                     val existing = articles.listByFeed(feed.id).map { ArchiveRecovery.Existing(it.id, it.url, it.mediaUrl) }
                     added += saveArticles(feed, ArchiveRecovery.newEpisodes(parsed.articles, existing) { FeedParser.stableId(feed.url, it.guid) }, recovered = true)
                 }
@@ -515,9 +519,14 @@ class Repository(val ctx: Context) {
             val id = FeedParser.stableId(feed.url, ra.remoteId)
             if (id in deleted) continue
             // Known under this id, or fetched directly before this feed was synced: update state only.
-            // Adoption never takes a recovered __archive row or a shared show-page link (ArchiveRecovery.adoptionTarget).
-            val existing = articles.byId(id) ?: ArchiveRecovery.adoptionTarget(ra.url, ra.mediaUrl, localRows.getOrPut(feed.id) { articles.listByFeed(feed.id) }.filter { it.id !in adopted })
-            if (existing != null) { adopted += existing.id; if (existing.id !in pending) articles.setRemoteState(existing.id, ra.isRead, ra.isFavorite, ra.remoteId); continue }
+            // Adoption never takes a recovered __archive row or a shared show-page link; an episode whose
+            // only local copy is a recovered row is skipped, not duplicated (ArchiveRecovery.syncMatch).
+            val byId = articles.byId(id)
+            when (val match = ArchiveRecovery.syncMatch(byId, ra.url, ra.mediaUrl, if (byId != null) emptyList() else localRows.getOrPut(feed.id) { articles.listByFeed(feed.id) }.filter { it.id !in adopted })) {
+                is ArchiveRecovery.SyncMatch.Adopt -> { adopted += match.row.id; if (match.row.id !in pending) articles.setRemoteState(match.row.id, ra.isRead, ra.isFavorite, ra.remoteId); continue }
+                is ArchiveRecovery.SyncMatch.Skip -> { adopted += match.id; continue }
+                ArchiveRecovery.SyncMatch.Insert -> {}
+            }
             val a = applyRules(ArticleEntity(id, feed.id, ra.title, ra.url, ra.content, "", ra.date, ra.author, ra.isRead, ra.isFavorite, ra.mediaUrl, remoteId = ra.remoteId), rules) ?: continue
             if (articles.insertAll(listOf(a)).firstOrNull() != -1L) { added++; if (feed.muted || "__no_notify" in a.labels.split(",")) quiet++ }
         }
@@ -592,6 +601,7 @@ class Repository(val ctx: Context) {
                         db.execSQL("ALTER TABLE filter_rules ADD COLUMN stop INTEGER NOT NULL DEFAULT 0")
                     }
                 }).fallbackToDestructiveMigration().build(),
-            OkHttpClient.Builder().cache(Cache(java.io.File(ctx.applicationContext.cacheDir, "http"), 50L * 1024 * 1024)).build()).also { instance = it } }
+            OkHttpClient.Builder().cache(Cache(java.io.File(ctx.applicationContext.cacheDir, "http"), 50L * 1024 * 1024))
+                .addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.archiveCredentialStripper).build()).also { instance = it } }
     }
 }

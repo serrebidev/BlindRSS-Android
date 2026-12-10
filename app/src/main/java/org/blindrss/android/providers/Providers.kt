@@ -35,7 +35,8 @@ interface SyncProvider {
 }
 
 abstract class BaseHttp {
-    protected val client = OkHttpClient()
+    // Credential headers never follow a redirect to another host (FetchIdentity.stripCrossHostCredentials).
+    protected val client = OkHttpClient.Builder().addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.crossHostCredentialStripper).build()
     protected fun req(url: String, auth: Pair<String, String>? = null, method: String = "GET", body: RequestBody? = null, form: Map<String, String>? = null): String {
         val b = Request.Builder().url(url)
         auth?.let { b.header(it.first, it.second) }

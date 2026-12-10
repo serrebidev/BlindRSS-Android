@@ -112,27 +112,66 @@ object WaybackArchive {
         for (i in 1 until arr.length()) { val row = arr.optJSONArray(i) ?: continue
             val ts = row.optString(0); val orig = row.optString(1)
             if (ts.isNotBlank() && orig.isNotBlank()) out += Snapshot(ts, "https://web.archive.org/web/${ts}id_/$orig") }
-        return out.sortedBy { it.timestamp }
+        // One capture per timestamp (the first row): the scan cursor is a
+        // timestamp, so a second row at the same second would be skipped.
+        return out.sortedBy { it.timestamp }.distinctBy { it.timestamp }
     }
     fun snapshotUrls(cdxJson: String, limit: Int = 24): List<String> = snapshots(cdxJson).take(limit).map { it.url }
 }
+
+// A non-2xx HTTP answer, with its status, so callers can tell a gone
+// resource (404/410) from a transient failure. Still an IOException.
+class HttpStatusException(val code: Int, message: String) : java.io.IOException(message)
 
 // Pure decisions behind automatic podcast archive recovery (issue #6), kept
 // out of the repository so cursor, dedupe and privacy rules are unit-tested.
 object ArchiveRecovery {
     data class Existing(val id: String, val link: String, val media: String?)
-    private val SENSITIVE = setOf("key", "api_key", "apikey", "auth", "authorization", "password", "passwd", "secret", "session", "sig", "signature", "token", "access_token", "refresh_token", "private", "credential", "credentials")
+    // Query parameter names that mark an address as credentialed. Long,
+    // unambiguous stems match anywhere in a name part; short ones ("key",
+    // "auth", "sig") match a whole part or its end ("apikey", "xauth"), so
+    // "keyword" or "author" stay scannable. Conservative on purpose: this
+    // only gates automatic scans.
+    private val SENSITIVE_STEMS = listOf("token", "secret", "passw", "signature", "session", "credential", "hmac", "authoriz", "private")
+    private val SENSITIVE_ENDINGS = listOf("key", "auth", "sig", "sid", "pwd", "pass", "jwt", "otp")
+    fun sensitiveQueryName(name: String): Boolean =
+        name.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2").lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+            .any { part -> SENSITIVE_STEMS.any { it in part } || SENSITIVE_ENDINGS.any { part.endsWith(it) } }
+    // Loopback, private, link-local, CGNAT, multicast/reserved and
+    // non-public names (localhost, *.local, single-label intranet hosts).
+    // Any IPv6 literal is refused: a public podcast feed on a raw IPv6
+    // address is not worth the classification risk for an automatic scan.
+    fun privateHost(rawHost: String): Boolean {
+        val h = rawHost.lowercase().trimEnd('.')
+        if (h.isEmpty() || h.startsWith("[") || ':' in h) return true
+        if ('.' !in h || h == "localhost" || listOf(".localhost", ".local", ".internal", ".home.arpa", ".lan", ".intranet").any { h.endsWith(it) }) return true
+        val last = h.substringAfterLast('.')
+        if (!Regex("^(0x[0-9a-f]*|[0-9]+)$").matches(last)) return false // a name, not an address
+        // Numeric last label: only a plain public dotted quad is acceptable.
+        val o = h.split('.').map { if (Regex("^(0|[1-9][0-9]{0,2})$").matches(it)) it.toInt() else return true }
+        if (o.size != 4 || o.any { it > 255 }) return true
+        val (a, b) = o[0] to o[1]
+        return a == 0 || a == 10 || a == 127 || a >= 224 || (a == 169 && b == 254) || (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) || (a == 100 && b in 64..127) || (a == 192 && b == 0) || (a == 198 && b in 18..19)
+    }
     // An automatic scan sends the full feed address to web.archive.org, so a
-    // credentialed or tokenized address is never sent on a schedule. The
-    // manual History button remains the listener's deliberate choice.
+    // credentialed, tokenized or private-network address is never sent on a
+    // schedule. The manual History button remains the listener's deliberate choice.
     fun safeForAutomatic(url: String): Boolean {
         val uri = try { java.net.URI(url) } catch (_: Exception) { return false }
         if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrBlank() || uri.userInfo != null || uri.fragment != null) return false
-        val names = (uri.rawQuery ?: "").split("&").filter { it.isNotBlank() }.map { it.substringBefore("=").lowercase() }
-        if (names.any { it in SENSITIVE || it.contains("token") || it.contains("secret") || it.contains("password") || it.contains("signature") }) return false
+        if (privateHost(uri.host)) return false
+        val names = (uri.rawQuery ?: "").split('&', ';').filter { it.isNotBlank() }.map { raw ->
+            try { java.net.URLDecoder.decode(raw.substringBefore("="), "UTF-8") } catch (_: Exception) { return false } }
+        if (names.any { sensitiveQueryName(it) }) return false
         val path = (uri.path ?: "").lowercase()
         return listOf("/token/", "/private/", "/secret/", "/auth/").none { it in path }
     }
+    // A snapshot fetch that can never succeed (gone from the archive, or an
+    // address OkHttp refuses) is skipped like a non-feed snapshot; anything
+    // else (network, 5xx, 429) pauses the scan to retry later.
+    fun skippableSnapshotFailure(e: Exception): Boolean =
+        (e is HttpStatusException && (e.code == 404 || e.code == 410)) || e is IllegalArgumentException
     // Unfinished catalogs continue on a later refresh the same day; a finished
     // one is rescanned monthly, matching the desktop rescan interval.
     fun due(lastScanAt: Long, complete: Boolean, now: Long): Boolean =
@@ -169,13 +208,36 @@ object ArchiveRecovery {
     // enclosures under one link are different episodes.
     fun adoptionTarget(link: String, media: String?, rows: List<ArticleEntity>): ArticleEntity? {
         val local = rows.filter { it.remoteId == null }
-        fun archived(a: ArticleEntity) = "__archive" in a.labels.split(",")
         val m = media?.takeIf { it.isNotBlank() }
-        if (m != null) local.firstOrNull { !archived(it) && it.mediaUrl == m }?.let { return it }
+        if (m != null) {
+            // Exactly one row with this enclosure, else the one that also has this link.
+            val byMedia = local.filter { !archived(it) && it.mediaUrl == m }
+            (byMedia.singleOrNull() ?: byMedia.filter { link.isNotEmpty() && it.url == link }.singleOrNull())?.let { return it }
+            if (byMedia.size > 1) return null // ambiguous duplicates: adopt neither
+        }
         if (link.isEmpty()) return null
         val only = local.filter { it.url == link }.singleOrNull() ?: return null
         if (archived(only) || (m != null && !only.mediaUrl.isNullOrBlank() && only.mediaUrl != m)) return null
         return only
+    }
+    private fun archived(a: ArticleEntity) = "__archive" in a.labels.split(",")
+    // What provider sync does with one remote article. A recovered __archive
+    // row is history: sync never writes server state onto it (even when the
+    // remote id hashes to the same row id) and never inserts a second, unread
+    // copy of the same episode; the server's unread state for it is ignored.
+    sealed class SyncMatch {
+        data class Adopt(val row: ArticleEntity) : SyncMatch()
+        data class Skip(val id: String) : SyncMatch()
+        object Insert : SyncMatch()
+    }
+    fun syncMatch(byId: ArticleEntity?, link: String, media: String?, rows: List<ArticleEntity>): SyncMatch {
+        if (byId != null) return if (archived(byId)) SyncMatch.Skip(byId.id) else SyncMatch.Adopt(byId)
+        adoptionTarget(link, media, rows)?.let { return SyncMatch.Adopt(it) }
+        val m = media?.takeIf { it.isNotBlank() }
+        val arc = rows.filter { archived(it) }
+        m?.let { mm -> arc.firstOrNull { it.mediaUrl == mm } }?.let { return SyncMatch.Skip(it.id) }
+        if (link.isNotEmpty()) rows.filter { it.url == link }.singleOrNull()?.takeIf { archived(it) && (m == null || it.mediaUrl.isNullOrBlank() || it.mediaUrl == m) }?.let { return SyncMatch.Skip(it.id) }
+        return SyncMatch.Insert
     }
 
     // Feed lineage, as the desktop follows it (core/podcast_archive.py
@@ -197,17 +259,23 @@ object ArchiveRecovery {
             val abs = try { java.net.URI(source).resolve(u).toString() } catch (_: Exception) { u }
             if (!sameAddress(abs, source) && safeForAutomatic(abs) && found.none { sameAddress(it, abs) }) found += abs
         }
-        NEW_FEED_URL.findAll(xml).forEach { add(it.groupValues[1]) }
-        LINK_TAG.findAll(xml).forEach { tag ->
+        // Bounded: a hostile document cannot force unbounded parsing.
+        for (nf in NEW_FEED_URL.findAll(xml)) { if (found.size >= MAX_LINEAGE) return found; add(nf.groupValues[1]) }
+        for (tag in LINK_TAG.findAll(xml)) { if (found.size >= MAX_LINEAGE) return found
             if (REL.find(tag.value)?.groupValues?.get(1)?.trim()?.lowercase() == "self") HREF.find(tag.value)?.let { add(it.groupValues[1]) } }
         return found
     }
     // Known lineage plus newly found addresses: deduplicated, never the
-    // subscribed address itself, privacy-gated, bounded.
+    // subscribed address itself, privacy-gated, bounded. When full, newly
+    // found addresses replace the tail of the known list, so a full list can
+    // still learn a later, better earlier address.
     fun mergeLineage(current: String, known: List<String>, found: List<String>): List<String> {
-        val out = mutableListOf<String>()
-        for (u in known + found) if (out.size < MAX_LINEAGE && safeForAutomatic(u) && !sameAddress(u, current) && out.none { sameAddress(it, u) }) out += u
-        return out
+        fun gated(list: List<String>, into: MutableList<String>) {
+            for (u in list) if (safeForAutomatic(u) && !sameAddress(u, current) && into.none { sameAddress(it, u) }) into += u }
+        val keep = mutableListOf<String>(); gated(known, keep)
+        val all = keep.toMutableList(); gated(found, all)
+        val fresh = all.drop(keep.size).take(MAX_LINEAGE)
+        return keep.take(MAX_LINEAGE - fresh.size) + fresh
     }
     // Persisted scan state key per address: the subscribed address keeps the
     // original key; each lineage address gets its own cursor under a hash.
