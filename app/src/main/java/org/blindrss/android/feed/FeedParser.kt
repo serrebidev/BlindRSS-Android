@@ -98,33 +98,14 @@ object FeedParser {
     }
 }
 
+// Nested OPML lives in OpmlTree.kt (issue #8; this file's FullText part is
+// owned by another slice). Entry.category is the encoded folder path (see
+// data/FolderTree.kt): "Uncategorized" at the root, "News / Canada" nested.
 object Opml {
     data class Entry(val title: String, val xmlUrl: String, val category: String)
-    fun parse(xml: String): List<Entry> {
-        val f = DocumentBuilderFactory.newInstance()
-        val doc = f.newDocumentBuilder().parse(InputSource(StringReader(xml)))
-        val out = mutableListOf<Entry>()
-        fun walk(e: Element, path: List<String>) {
-            val kids = e.childNodes
-            for (i in 0 until kids.length) { val n = kids.item(i); if (n is Element && n.tagName == "outline") {
-                val url = n.getAttribute("xmlUrl")
-                val t = n.getAttribute("title").ifEmpty { n.getAttribute("text") }
-                if (url.isNotEmpty()) out += Entry(t, url, path.joinToString(" / ").ifEmpty { "Uncategorized" }) else walk(n, path + t)
-            } }
-        }
-        val bodies = doc.getElementsByTagName("body"); if (bodies.length > 0) walk(bodies.item(0) as Element, emptyList())
-        return out
-    }
-    fun write(feeds: List<Pair<String, Pair<String, String>>>): String {
-        val sb = StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"1.0\"><head><title>BlindRSS Subscriptions</title></head><body>\n")
-        val byCat = feeds.groupBy { it.second.second }
-        for ((cat, list) in byCat) {
-            fun esc(s: String) = s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
-            if (cat == "Uncategorized" || cat.isBlank()) list.forEach { sb.append("<outline text=\"${esc(it.first)}\" title=\"${esc(it.first)}\" type=\"rss\" xmlUrl=\"${esc(it.second.first)}\"/>\n") }
-            else { sb.append("<outline text=\"${esc(cat)}\" title=\"${esc(cat)}\">\n"); list.forEach { sb.append("<outline text=\"${esc(it.first)}\" title=\"${esc(it.first)}\" type=\"rss\" xmlUrl=\"${esc(it.second.first)}\"/>\n") }; sb.append("</outline>\n") }
-        }
-        return sb.append("</body></opml>").toString()
-    }
+    fun parse(xml: String): List<Entry> = OpmlTree.flatten(OpmlTree.parseTree(xml))
+    fun write(feeds: List<Pair<String, Pair<String, String>>>): String =
+        OpmlTree.writeNested(feeds.map { Triple(it.first, it.second.first, it.second.second) })
 }
 
 object FeedDiscovery {

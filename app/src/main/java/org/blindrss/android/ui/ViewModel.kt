@@ -107,7 +107,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun purgeAllDeleted() { viewModelScope.launch { repo.misc.purgeAllDeleted(); announce("All deleted articles purged") } }
     fun markAllRead() { viewModelScope.launch { repo.markAllRead(); announce("All articles marked read") } }
     fun markFeedRead(f: FeedEntity) { viewModelScope.launch { repo.markFeedRead(f); announce("Marked all read in ${f.title}") } }
-    fun importOpml(xml: String) { viewModelScope.launch { val n = repo.importOpml(xml); announce("Imported $n feeds from OPML") } }
+    fun importOpml(xml: String) { viewModelScope.launch { try { val n = repo.importOpml(xml); announce("Imported $n feeds from OPML") } catch (e: Exception) { announce("OPML import failed: ${e.message}") } } }
     fun importTakeout(bytes: ByteArray) { viewModelScope.launch { try { val n = repo.importTakeout(bytes); announce("Imported $n subscriptions from YouTube Takeout") } catch (e: Exception) { announce("Takeout import failed: ${e.message}") } } }
     // YouTube account sign-in (device-code flow): Idle / Waiting(code) /
     // Working / Failed(message). Signed-in state itself lives in settings.
@@ -132,8 +132,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) { ytSignIn.value = YtSignIn.Failed(e.message ?: "Sign-in failed"); announce("YouTube sign-in failed: ${e.message}") } } }
     fun signOutYouTube() { viewModelScope.launch { repo.settings.clearYoutubeSession(); ytSignIn.value = YtSignIn.Idle; announce("Signed out of YouTube") } }
     fun recoverArchive(f: FeedEntity) { viewModelScope.launch { announce("Checking the Wayback Machine for ${f.title}"); try { val n = repo.recoverArchive(f); announce("Recovered $n archived episodes for ${f.title}") } catch (e: Exception) { announce("Archive recovery failed: ${e.message}") } } }
-    fun renameCategory(old: String, new: String) { viewModelScope.launch { repo.renameCategory(old, new); announce("Category renamed to $new") } }
-    fun deleteCategory(name: String) { viewModelScope.launch { repo.deleteCategory(name); announce("Category $name deleted. Its feeds moved to Uncategorized.") } }
+    // Folder tree (issue #8): category rows feed the tree alongside feed
+    // paths; ensureFolderTree migrates legacy path strings once at launch.
+    val folders: StateFlow<List<CategoryEntity>> = repo.misc.observeCategories().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    init { viewModelScope.launch { try { repo.ensureFolderTree() } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e) } } }
+    fun renameCategory(old: String, newLeaf: String) { viewModelScope.launch { try { repo.renameCategory(old, newLeaf); announce("Folder renamed to $newLeaf") } catch (e: Exception) { announce("Could not rename folder: ${e.message}") } } }
+    fun deleteCategory(name: String) { viewModelScope.launch { try { repo.deleteCategory(name); announce("Folder ${FolderPath.display(name)} deleted. Its feeds moved to Uncategorized, subfolders moved up one level.") } catch (e: Exception) { announce("Could not delete folder: ${e.message}") } } }
+    fun createFolder(parentPath: String, leaf: String) { viewModelScope.launch { try { val segs = repo.createFolder(parentPath, leaf); announce("Folder created: ${FolderPath.display(segs)}") } catch (e: Exception) { announce("Could not create folder: ${e.message}") } } }
+    fun moveFolder(old: String, newParentPath: String) { viewModelScope.launch { try { val segs = repo.moveFolder(old, newParentPath); announce("Folder moved to ${FolderPath.display(segs)}") } catch (e: Exception) { announce("Could not move folder: ${e.message}") } } }
     // Open Media by URL: a throwaway article (feed 0) the player resolves —
     // direct media links play as-is, pages go through yt-dlp like Video Search.
     fun openMediaUrl(url: String) { val u = url.trim(); if (u.isBlank()) return
