@@ -30,7 +30,8 @@ class NotifyPostingTest {
     }
 
     private fun posted() =
-        shadowOf(RuntimeEnvironment.getApplication().getSystemService(NotificationManager::class.java)).allNotifications
+        shadowOf(RuntimeEnvironment.getApplication().getSystemService(NotificationManager::class.java))
+            .activeNotifications.toList()
 
     @Test fun countModePostsSingleSummary() {
         val ctx = RuntimeEnvironment.getApplication()

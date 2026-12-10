@@ -85,7 +85,7 @@ class GoogleRemotePlayer(private val client: RemoteMediaClient) : RemotePlayer {
     override fun pause() { runCatching { client.pause() } }
     override fun seekTo(ms: Long) { lastPositionMs = ms.coerceAtLeast(0); runCatching { client.seek(ms.coerceAtLeast(0)) } }
     override fun positionMs(): Long = client.mediaStatus?.streamPosition?.takeIf { it >= 0 } ?: lastPositionMs
-    override fun durationMs(): Long = client.mediaStatus?.streamDuration?.takeIf { it > 0 } ?: 0L
+    override fun durationMs(): Long = client.mediaStatus?.mediaInfo?.streamDuration?.takeIf { it > 0 } ?: 0L
     override fun isPlaying(): Boolean = client.mediaStatus?.playerState == MediaStatus.PLAYER_STATE_PLAYING
     override fun stopReceiver() { runCatching { client.stop() } }
 }

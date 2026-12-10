@@ -65,7 +65,7 @@ object Ytdl {
         init(ctx)
         val req = YoutubeDLRequest(pageUrl).addOption("-J").addOption("--skip-download").addOption("--write-comments")
             .addOption("--no-playlist").addOption("--no-warnings")
-        val res = try { YoutubeDL.execute(req) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
+        val res = try { YoutubeDL.execute(req, null, null) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
         val out = res.out.trim()
         if (!out.startsWith("{")) throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No video info found on this page")
         return out
@@ -77,7 +77,7 @@ object Ytdl {
         init(ctx)
         val req = YoutubeDLRequest(pageUrl).addOption("-J").addOption("--skip-download")
             .addOption("--no-playlist").addOption("--no-warnings")
-        val res = try { YoutubeDL.execute(req) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
+        val res = try { YoutubeDL.execute(req, null, null) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
         val out = res.out.trim()
         if (!out.startsWith("{")) throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No video info found on this page")
         return out
@@ -92,7 +92,7 @@ object Ytdl {
         init(ctx)
         val req = YoutubeDLRequest(pageUrl).addOption("-f", "bestaudio[ext=m4a]/bestaudio/best[acodec!=none]")
             .addOption("--get-url").addOption("--no-playlist").addOption("--no-warnings")
-        val res = try { YoutubeDL.execute(req) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
+        val res = try { YoutubeDL.execute(req, null, null) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
         val url = res.out.lines().firstOrNull { it.startsWith("http") } ?: throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No audio found on this page")
         val ext = DownloadFormats.deriveExt(url, null)
         streams[key] = ResolvedMedia(url, ext, DownloadFormats.mimeFor(url, null), DownloadKind.AUDIO,

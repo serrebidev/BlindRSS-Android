@@ -101,7 +101,7 @@ fun YouTubeHomeScreen(nav: androidx.navigation.NavController, vm: AppViewModel) 
     LaunchedEffect(Unit) { try { val (r, s, missing) = vm.repo.youtubeHome(); recs = r; subs = s
         status = (if (r.isEmpty() && s.isEmpty()) "Nothing returned. The sign-in may have expired." else "") +
             if (missing > 0) " $missing videos did not include a channel, so they cannot be subscribed to from here." else ""
-        catch (e: Exception) { status = "Could not load YouTube home: ${e.message}" } }
+        } catch (e: Exception) { status = "Could not load YouTube home: ${e.message}" } }
     Scaffold(topBar = { TopAppBar(title = { Text("YouTube home", Modifier.semantics { heading() }) },
         navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp)) { LiveAnnouncer(vm)

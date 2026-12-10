@@ -160,6 +160,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
     if (askFormat) DownloadAsDialog(vm, a) { askFormat = false }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: NavController, vm: AppViewModel, emptyText: String,
     scopeKey: String = "all", lockedRead: ReadFilter? = null, lockMedia: Boolean = false) {

@@ -29,7 +29,9 @@ object YouTubeAccount {
     data class ClientConstants(val id: String, val secret: String) {
         override fun toString(): String = "ClientConstants(id=$id, secret=[REDACTED])"
     }
-    data class DeviceCode(val userCode: String, val deviceCode: String, val verificationUrl: String, val intervalSec: Int, val expiresInSec: Int)
+    data class DeviceCode(val userCode: String, val deviceCode: String, val verificationUrl: String, val intervalSec: Int, val expiresInSec: Int) {
+        override fun toString(): String = "DeviceCode(userCode=$userCode, deviceCode=[REDACTED], verificationUrl=$verificationUrl, intervalSec=$intervalSec, expiresInSec=$expiresInSec)"
+    }
     data class Tokens(val accessToken: String, val refreshToken: String) {
         override fun toString(): String = "Tokens(accessToken=[REDACTED], refreshToken=[REDACTED])"
     }

@@ -138,4 +138,3 @@ object YouTubeInnertube {
 
     fun streamUrl(pageUrl: String): String? = bestAudioFormat(pageUrl)?.url
 }
-}
