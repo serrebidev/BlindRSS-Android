@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.ui.res.stringResource
 import org.blindrss.android.R
-import org.blindrss.android.data.ChapterEntity
 
 private fun clock(ms: Long): String { val s = ms / 1000; return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60) }
 private fun spoken(ms: Long): String { val s = ms / 1000; val h = s / 3600; val m = s / 60 % 60
@@ -62,8 +61,7 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
     val downloads by remember { vm.repo.misc.observeDownloaded() }.collectAsState(emptyList())
     var pos by remember { mutableStateOf(0L) }; var dur by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) { while (true) { pos = p.position(); dur = p.duration(); kotlinx.coroutines.delay(500) } }
-    var chapters by remember { mutableStateOf(emptyList<ChapterEntity>()) }
-    LaunchedEffect(title) { kotlinx.coroutines.delay(1500); chapters = p.chapterList() }
+    val chapters by p.chaptersFlow.collectAsState(); val chaptersLoading by p.chaptersLoading.collectAsState()
     Scaffold(topBar = { TopAppBar(title = { Text("Now playing", Modifier.semantics { heading() }) },
         navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.minimize_player) }) { Icon(Icons.Filled.KeyboardArrowDown, null) } }) }) { pad ->
         LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -86,6 +84,7 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
                 OutlinedButton({ p.forward60() }, Modifier.semantics { contentDescription = ctx.getString(R.string.forward_60_seconds) }) { Text("Forward 60s") }
                 OutlinedButton({ showJump = true; jumpError = "" }, Modifier.semantics { contentDescription = ctx.getString(R.string.jump_to_time) }) { Text(stringResource(R.string.jump_to_time)) }
             } }
+            if (chaptersLoading && chapters.isEmpty()) item { Text("Loading chapters…", style = MaterialTheme.typography.bodySmall) }
             if (chapters.isNotEmpty()) item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton({ p.prevChapter() }, Modifier.weight(1f)) { Text(stringResource(R.string.previous_chapter)) }
                 OutlinedButton({ p.nextChapter() }, Modifier.weight(1f)) { Text(stringResource(R.string.next_chapter)) } } }

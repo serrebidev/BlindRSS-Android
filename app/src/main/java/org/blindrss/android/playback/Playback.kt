@@ -99,7 +99,8 @@ class PlayerController private constructor(private val ctx: Context, private val
     private val _index = MutableStateFlow(-1); val index: StateFlow<Int> = _index
     private val _error = MutableStateFlow(""); val error: StateFlow<String> = _error
     private var sleepJob: Job? = null
-    private var chapters: List<org.blindrss.android.data.ChapterEntity> = emptyList()
+    private val _chapters = MutableStateFlow<List<org.blindrss.android.data.ChapterEntity>>(emptyList()); val chaptersFlow: StateFlow<List<org.blindrss.android.data.ChapterEntity>> = _chapters
+    private val _chaptersLoading = MutableStateFlow(false); val chaptersLoading: StateFlow<Boolean> = _chaptersLoading
     private var connection: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private var eq: android.media.audiofx.Equalizer? = null
     private var sponsorSegments: List<Pair<Long, Long>> = emptyList()
@@ -150,11 +151,15 @@ class PlayerController private constructor(private val ctx: Context, private val
         if (spoken) return
         currentEpisode = item?.mediaId?.takeIf { it.isNotEmpty() }
         _title.value = item?.mediaMetadata?.title?.toString().orEmpty()
-        chapters = emptyList(); sponsorSegments = emptyList()
-        val id = currentEpisode ?: return
+        _chapters.value = emptyList(); sponsorSegments = emptyList()
+        val id = currentEpisode ?: run { _chaptersLoading.value = false; return }
+        _chaptersLoading.value = true
         scope.launch {
-            val a = repo.articles.byId(id) ?: return@launch
-            chapters = repo.misc.chapters(id).ifEmpty { repo.ensureChapters(a) }
+            val a = repo.articles.byId(id) ?: run { if (currentEpisode == id) _chaptersLoading.value = false; return@launch }
+            val loaded = repo.ensureChapters(a)
+            // Switching episodes during a slow load must not install the
+            // previous episode's chapters.
+            if (currentEpisode == id) { _chapters.value = loaded; _chaptersLoading.value = false }
             loadSponsorBlock(a.url)
             // Resume where this episode was left, unless it was finished.
             val saved = repo.misc.playback(id)
@@ -206,7 +211,7 @@ class PlayerController private constructor(private val ctx: Context, private val
 
     // Read aloud: first audio part now, later parts appended as they are synthesized.
     fun playSpoken(articleId: String, title: String, first: File) {
-        connect(); scope.launch { saveState() }; spoken = true; currentEpisode = null; _title.value = title; chapters = emptyList(); sponsorSegments = emptyList()
+        connect(); scope.launch { saveState() }; spoken = true; currentEpisode = null; _title.value = title; _chapters.value = emptyList(); _chaptersLoading.value = false; sponsorSegments = emptyList()
         exo.setMediaItem(MediaItem.Builder().setUri(Uri.fromFile(first)).setMediaMetadata(MediaMetadata.Builder().setTitle(title).build()).build()); exo.prepare(); exo.play()
     }
     // If playback already ran out while this part was being made, continue from it.
@@ -263,11 +268,11 @@ class PlayerController private constructor(private val ctx: Context, private val
         _sleepAt.value = System.currentTimeMillis() + minutes * 60000L
         sleepJob = scope.launch { delay(minutes * 60000L); exo.pause(); _sleepAt.value = 0 }
     }
-    fun chapterList() = chapters
+    fun chapterList() = _chapters.value
     fun currentId(): String? = currentEpisode
-    fun seekChapter(i: Int) { chapters.getOrNull(i)?.let { exo.seekTo(it.startMs) } }
-    fun nextChapter() { val pos = position(); seekChapter(chapters.indexOfLast { it.startMs <= pos } + 1) }
-    fun prevChapter() { val pos = position(); val i = chapters.indexOfLast { it.startMs < pos - 3000 }; seekChapter(if (i >= 0) i else 0) }
+    fun seekChapter(i: Int) { _chapters.value.getOrNull(i)?.let { exo.seekTo(ChapterLogic.clampSeek(it.startMs, exo.duration.coerceAtLeast(0))) } }
+    fun nextChapter() { val list = _chapters.value; ChapterLogic.nextIndex(list.map { it.startMs }, position()).takeIf { it >= 0 }?.let { seekChapter(it) } }
+    fun prevChapter() { val list = _chapters.value; if (list.isNotEmpty()) seekChapter(ChapterLogic.prevIndex(list.map { it.startMs }, position())) }
     suspend fun saveState() {
         val id = currentEpisode ?: return; val dur = exo.duration
         if (dur > 0 && exo.currentPosition > dur - 30_000) return // near the end: the end handler marks it played
