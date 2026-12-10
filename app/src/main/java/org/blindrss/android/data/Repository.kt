@@ -27,6 +27,7 @@ class Repository(val ctx: Context) {
     // instances do not see each other's writes (lists would not update), two caches on one folder corrupt it.
     val db: AppDatabase = shared(ctx).first
     val feeds = db.feedDao(); val articles = db.articleDao(); val misc = db.miscDao()
+    val folders = FolderStore(feeds, articles, misc)
     val settings = SettingsStore(ctx)
     private val http: OkHttpClient = shared(ctx).second
 
@@ -83,9 +84,12 @@ class Repository(val ctx: Context) {
         val items = VideoSearch.entriesToListingItems(json)
         return if (items.isEmpty()) null else VideoSearch.flatTitle(json).ifEmpty { url } to items
     }
+    // Idempotent runtime migration of legacy "Parent / Child" strings to the
+    // canonical escaped path form, plus folder-row repair (data/FolderTree.kt).
+    suspend fun ensureFolderTree() = withContext(Dispatchers.IO) { folders.ensureTree() }
     // With a provider signed in, the feed is subscribed on the server; Fever (no subscribe API) stays local.
     suspend fun addFeed(urlInput: String, categoryInput: String = "Uncategorized", syncAfter: Boolean = true): FeedEntity = withContext(Dispatchers.IO) {
-        val category = categoryInput.trim().ifEmpty { "Uncategorized" }
+        val category = FolderPath.canonical(categoryInput)
         val url = resolveFeedUrl(urlInput)
         feeds.byUrl(url)?.let { existing ->
             if (syncAfter && category != "Uncategorized" && !existing.category.equals(category, ignoreCase = true)) {
@@ -96,12 +100,17 @@ class Repository(val ctx: Context) {
         }
         val listing = MediaSites.listingKind(url) != null
         if (!listing) buildProvider()?.let { p ->
-            val remote = if (p is MinifluxProvider) p.createOrFindFeed(url, category, moveExisting = syncAfter) else p.addFeed(url, category)
+            // Providers are flat: they receive the plain display path and their
+            // label comes back in the same form; canonical() re-escapes it.
+            val providerCategory = FolderPath.display(category)
+            val remote = if (p is MinifluxProvider) p.createOrFindFeed(url, providerCategory, moveExisting = syncAfter) else p.addFeed(url, providerCategory)
             remote?.let { rf ->
-            if (syncAfter) syncWith(p) else feeds.insert(FeedEntity(url = rf.url.ifEmpty { url }, title = rf.title.ifEmpty { url }, category = rf.category, remoteId = rf.remoteId))
+            if (syncAfter) syncWith(p) else { val rc = FolderPath.canonical(rf.category)
+                feeds.insert(FeedEntity(url = rf.url.ifEmpty { url }, title = rf.title.ifEmpty { url }, category = rc, remoteId = rf.remoteId)); folders.ensurePath(FolderPath.decode(rc)) }
             (feeds.byRemoteId(rf.remoteId) ?: feeds.byUrl(url))?.let { return@withContext it } } }
         val parsed = if (listing) fetchListingFeed(url) else FeedParser.parse(fetchText(url), url)
         val id = feeds.insert(FeedEntity(url = url, title = parsed.title, category = category, description = parsed.description, siteTitle = parsed.title))
+        folders.ensurePath(FolderPath.decode(category))
         val feed = feeds.byId(id)!!
         saveArticles(feed, parsed.articles); feed
     }
@@ -124,21 +133,22 @@ class Repository(val ctx: Context) {
     // Feed properties. Provider feeds are renamed and moved on the server first, so the next sync keeps the change;
     // their address belongs to the server. A local feed's new address must answer with a feed before anything is saved.
     suspend fun updateFeed(f: FeedEntity, titleInput: String, categoryInput: String, urlInput: String) = withContext(Dispatchers.IO) {
-        val title = titleInput.trim(); val category = categoryInput.trim().ifEmpty { "Uncategorized" }
+        val title = titleInput.trim(); val category = FolderPath.canonical(categoryInput)
         if (title.isEmpty()) throw java.io.IOException("Title is required")
         val cur = feeds.byId(f.id) ?: throw java.io.IOException("This feed no longer exists")
         cur.remoteId?.let { remote ->
-            if (title != cur.title || category != cur.category) (buildProvider() ?: throw java.io.IOException("No provider signed in")).updateFeed(remote, cur.title, title, cur.category, category)
-            feeds.update(cur.copy(title = title, category = category)); return@withContext
+            if (title != cur.title || category != cur.category) (buildProvider() ?: throw java.io.IOException("No provider signed in")).updateFeed(remote, cur.title, title, FolderPath.display(cur.category), FolderPath.display(category))
+            feeds.update(cur.copy(title = title, category = category)); folders.ensurePath(FolderPath.decode(category)); return@withContext
         }
         val typed = urlInput.trim(); if (typed.isEmpty()) throw java.io.IOException("Feed address is required")
-        if (typed == cur.url) { feeds.update(cur.copy(title = title, category = category)); return@withContext }
+        if (typed == cur.url) { feeds.update(cur.copy(title = title, category = category)); folders.ensurePath(FolderPath.decode(category)); return@withContext }
         val url = resolveFeedUrl(typed)
         feeds.byUrl(url)?.takeIf { it.id != cur.id }?.let { throw java.io.IOException("Already subscribed at that address: ${it.title}") }
         val parsed = if (MediaSites.listingKind(url) != null) fetchListingFeed(url) else {
             val body = fetchText(url); if (!looksLikeFeed(body)) throw java.io.IOException("No feed found at $url"); FeedParser.parse(body, url) }
         db.withTransaction { adoptArticles(cur.id, url, parsed.articles)
             feeds.update(cur.copy(url = url, title = title, category = category, lastError = null, lastSuccessAt = System.currentTimeMillis(), consecutiveFailures = 0)) }
+        folders.ensurePath(FolderPath.decode(category))
         saveArticles(feeds.byId(cur.id)!!, parsed.articles)
     }
     // Article ids hash the feed address, so a moved feed would come back as all new. Articles (and deleted ones) that
@@ -266,22 +276,16 @@ class Repository(val ctx: Context) {
     suspend fun deleteArticle(row: ArticleEntity) {
         val a = articles.byId(row.id) ?: row // list rows carry no content; the trash copy needs it
         when (settings.deleteBehaviour.first()) {
-            "MOVE" -> articles.setFolder(a.id, settings.deleteMoveTarget.first().ifBlank { "Uncategorized" })
+            "MOVE" -> articles.setFolder(a.id, FolderPath.canonical(settings.deleteMoveTarget.first()))
             "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id) }
             else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id) }
         }
     }
-    // Bulk delete (issue #16): the behaviour setting is read once, full rows
-    // are re-read (list rows carry no content), and the whole set runs in one
-    // transaction so a failure midway deletes nothing instead of leaving a
-    // half-deleted selection with no record. The deleted-labels sidecar is
-    // maintained exactly as in deleteArticle (archive6): saved on tombstone,
-    // cleared on permanent. Returns (count, ids acted on, behaviour).
-    // Downloaded files and the Up next queue are cleaned up by the caller;
-    // download/chapter/playback rows go here for real deletes.
+    // Bulk delete (issue #16): one transaction, label sidecar maintained
+    // exactly as deleteArticle above, MOVE target canonicalised (folders8).
     suspend fun deleteArticles(rows: List<ArticleEntity>): Triple<Int, List<String>, String> {
         val behaviour = settings.deleteBehaviour.first()
-        val target = settings.deleteMoveTarget.first().ifBlank { "Uncategorized" }
+        val target = FolderPath.canonical(settings.deleteMoveTarget.first())
         val done = mutableListOf<String>()
         db.withTransaction {
             for (row in rows) {
@@ -301,8 +305,42 @@ class Repository(val ctx: Context) {
     suspend fun restoreDeleted(id: String) { val d = misc.deletedById(id) ?: return; val labels = settings.deletedLabels(id); articles.insertAll(listOf(ArticleEntity(d.id, d.feedId, d.title, d.url, d.content, d.description, d.date, d.author, d.isRead, d.isFavorite, d.mediaUrl, d.mediaType, labels = labels))); misc.purgeDeleted(id); settings.clearDeletedLabels(id) }
     suspend fun purgeDeletedArticle(id: String) { misc.purgeDeleted(id); settings.clearDeletedLabels(id) }
     suspend fun purgeAllDeletedArticles() { misc.purgeAllDeleted(); settings.clearAllDeletedLabels() }
-    suspend fun importOpml(xml: String): Int { var n = 0; for (e in Opml.parse(xml)) { try { addFeed(e.xmlUrl, e.category, syncAfter = false); n++ } catch (_: Exception) {} }
-        if (n > 0) try { syncProvider() } catch (_: Exception) {}; return n }
+    // Nested OPML import: folder outlines (including empty ones) become
+    // folder rows, feeds land at their encoded path, and a feed already in
+    // the library MOVES to the OPML folder instead of staying put (provider
+    // feeds are moved on the server first, flat display path; a failed
+    // provider move still leaves the local branch placement, which syncWith
+    // preserves against flat providers).
+    suspend fun importOpml(xml: String): Int = withContext(Dispatchers.IO) {
+        val tree = OpmlTree.parseTree(xml)
+        folders.ensureTree()
+        folders.ensurePaths(OpmlTree.folderPaths(tree))
+        var n = 0
+        for (e in OpmlTree.flatten(tree)) {
+            try {
+                val target = FolderPath.canonical(e.category)
+                val existing = feeds.byUrl(e.xmlUrl) ?: feeds.byUrl(FeedDiscovery.normalizeInput(e.xmlUrl))
+                if (existing != null) {
+                    if (existing.category != target) {
+                        existing.remoteId?.let { rid -> try {
+                            buildProvider()?.updateFeed(rid, existing.title, existing.title, FolderPath.display(existing.category), FolderPath.display(target))
+                        } catch (_: Exception) { } }
+                        feeds.update(existing.copy(category = target))
+                        folders.ensurePath(FolderPath.decode(target))
+                    }
+                    n++
+                } else {
+                    // addFeed resolves the address first, so an already-known
+                    // feed can surface here instead; move it like the direct
+                    // lookup above (import is a reorganization, not a no-op).
+                    val added = addFeed(e.xmlUrl, target, syncAfter = false)
+                    if (added.category != target) feeds.update(added.copy(category = target))
+                    n++
+                }
+            } catch (_: Exception) { }
+        }
+        if (n > 0) try { syncProvider() } catch (_: Exception) {}
+        n }
     // YouTube Takeout ZIP: subscriptions, playlists and watched channels
     // become subscriptions in the YouTube category.
     suspend fun importTakeout(zipBytes: ByteArray): Int { var n = 0
@@ -475,12 +513,34 @@ class Repository(val ctx: Context) {
         articles.deleteByFeed(f.id); feeds.delete(f)
     }
     suspend fun markFeedRead(f: FeedEntity) = withContext(Dispatchers.IO) { articles.markFeedRead(f.id); f.remoteId?.let { id -> try { buildProvider()?.markFeedRead(id) } catch (_: Exception) {} } }
-    // Category management (Categories screen): a category is the string on
-    // its feeds plus matching article folder overrides from filter rules.
-    suspend fun renameCategory(old: String, new: String) = withContext(Dispatchers.IO) { feeds.renameCategory(old, new); articles.renameFolder(old, new) }
-    suspend fun deleteCategory(name: String) = withContext(Dispatchers.IO) { feeds.renameCategory(name, "Uncategorized"); articles.renameFolder(name, null) }
+    // Folder branch management (Categories screen), via FolderStore: paths
+    // are encoded strings (legacy "A / B" also accepted), rename takes the new
+    // LEAF name. All three cascade to descendant feeds, article folder
+    // overrides and filter-rule targets. Provider feeds keep their local
+    // placement; the next sync preserves a nested local path against a flat
+    // provider category (syncWith).
+    suspend fun renameCategory(old: String, newLeaf: String) = withContext(Dispatchers.IO) {
+        val oldSegs = FolderPath.decode(old)
+        val newSegs = folders.renameBranch(oldSegs, newLeaf)
+        remapDeleteTarget(oldSegs, newSegs) }
+    suspend fun createFolder(parentPath: String, leaf: String): List<String> = withContext(Dispatchers.IO) {
+        folders.createFolder(if (parentPath.isBlank()) emptyList() else FolderPath.decode(parentPath), leaf) }
+    suspend fun moveFolder(old: String, newParentPath: String): List<String> = withContext(Dispatchers.IO) {
+        val oldSegs = FolderPath.decode(old)
+        val newSegs = folders.moveBranch(oldSegs, if (newParentPath.isBlank()) emptyList() else FolderPath.decode(newParentPath))
+        remapDeleteTarget(oldSegs, newSegs); newSegs }
+    suspend fun deleteCategory(name: String) = withContext(Dispatchers.IO) {
+        val mapping = folders.deleteBranch(FolderPath.decode(name))
+        val cur = FolderPath.decode(settings.deleteMoveTarget.first())
+        mapping[cur]?.let { settings.setDeleteBehaviour(settings.deleteBehaviour.first(), FolderPath.encode(it)) } }
+    private suspend fun remapDeleteTarget(old: List<String>, newSegs: List<String>) {
+        FolderPath.remap(FolderPath.decode(settings.deleteMoveTarget.first()), old, newSegs)
+            ?.let { settings.setDeleteBehaviour(settings.deleteBehaviour.first(), FolderPath.encode(it)) } }
     suspend fun markAllRead() = withContext(Dispatchers.IO) { articles.markAllRead(); try { buildProvider()?.markAllRead() } catch (_: Exception) {} }
-    suspend fun exportOpml(): String { val list = feeds.all().map { it.title to (it.url to it.category) }; return Opml.write(list) }
+    suspend fun exportOpml(): String = withContext(Dispatchers.IO) {
+        folders.ensureTree()
+        val list = feeds.all().map { Triple(it.title, it.url, FolderPath.canonical(it.category)) }
+        OpmlTree.writeNested(list, folders.allRowPaths()) }
     suspend fun fullText(a: ArticleEntity): String {
         if (OFFLINE in a.labels.split(",")) return a.content
         // Miniflux can extract server-side; prefer it for Miniflux-synced articles.
@@ -700,9 +760,21 @@ class Repository(val ctx: Context) {
         for (f in feeds.all()) if (f.remoteId != null && f.remoteId !in remoteIds) { articles.deleteByFeed(f.id); feeds.delete(f) }
         for (rf in remoteFeeds) {
             val cur = feeds.byRemoteId(rf.remoteId) ?: feeds.byUrl(rf.url)
-            if (cur == null) feeds.insert(FeedEntity(url = rf.url, title = rf.title, category = rf.category, remoteId = rf.remoteId))
-            else { val next = cur.copy(remoteId = rf.remoteId, title = rf.title.ifBlank { cur.title }, category = rf.category); if (next != cur) feeds.update(next) }
+            // Flat providers cannot represent a local branch: when the local
+            // path is nested and the provider's is a single segment, keep the
+            // local placement instead of flattening it on every sync. A
+            // provider path that itself decodes nested ("A / B") still wins.
+            val remoteSegs = FolderPath.decode(rf.category)
+            if (cur == null) feeds.insert(FeedEntity(url = rf.url, title = rf.title, category = FolderPath.encode(remoteSegs), remoteId = rf.remoteId))
+            else {
+                val localSegs = FolderPath.decode(cur.category)
+                val keepLocal = localSegs.size > 1 && remoteSegs.size == 1 && !FolderPath.isRoot(localSegs)
+                val next = cur.copy(remoteId = rf.remoteId, title = rf.title.ifBlank { cur.title },
+                    category = if (keepLocal) FolderPath.encode(localSegs) else FolderPath.encode(remoteSegs))
+                if (next != cur) feeds.update(next)
+            }
         }
+        folders.ensurePaths(remoteFeeds.map { FolderPath.decode(it.category) })
         val byRemote = feeds.all().filter { it.remoteId != null }.associateBy { it.remoteId }
         val owned = byRemote.values.map { it.id }.toSet()
         val rules = misc.enabledRules(); val deleted = misc.deletedIds().toHashSet()

@@ -7,6 +7,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -338,20 +340,28 @@ fun FeedRow(f: FeedEntity, cat: String, nav: NavController, vm: AppViewModel) {
     }
 }
 
-// One TalkBack stop per category. Double tap opens its articles; expand, play and download are actions.
+// One TalkBack stop per folder node (issue #8). `cat` is the encoded path
+// identity and `feeds` the whole branch; the spoken text gives the leaf name,
+// tree level, parent folder and branch/direct counts so duplicate leaf names
+// under different parents are distinguishable. Double tap opens the branch's
+// articles (descendants included); expand, play and download are actions.
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun CategoryRow(cat: String, feeds: List<FeedEntity>, open: Boolean, nav: NavController, vm: AppViewModel, onToggle: () -> Unit) {
+fun CategoryRow(cat: String, feeds: List<FeedEntity>, open: Boolean, nav: NavController, vm: AppViewModel, onToggle: () -> Unit, level: Int = 1, directCount: Int = feeds.size) {
     var menu by remember { mutableStateOf(false) }
     val canDownload by vm.repo.settings.categoryDownloads.collectAsState(false)
-    val actions = listOf((if (open) "Collapse" else "Expand") to onToggle, "Play category" to { vm.playCategory(cat, feeds) }) +
-        (if (canDownload) listOf("Download category" to { vm.downloadCategory(cat, feeds) }) else emptyList())
-    val count = if (feeds.size == 1) "1 feed" else "${feeds.size} feeds"
-    Box(Modifier.fillMaxWidth()) {
-        ListItem(headlineContent = { Text(cat) }, supportingContent = { Text(count) }, leadingContent = { Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null) },
+    val leaf = FolderPath.leafOf(cat)
+    val parentSegs = FolderPath.decode(cat).dropLast(1)
+    val actions = listOf((if (open) "Collapse" else "Expand") to onToggle, "Play category" to { vm.playCategory(FolderPath.display(cat), feeds) }) +
+        (if (canDownload) listOf("Download category" to { vm.downloadCategory(FolderPath.display(cat), feeds) }) else emptyList())
+    val branchCount = if (feeds.size == 1) "1 feed in branch" else "${feeds.size} feeds in branch"
+    val directText = if (directCount != feeds.size) ", $directCount directly here" else ""
+    val where = if (parentSegs.isEmpty()) "top level" else "in ${FolderPath.display(parentSegs)}"
+    Box(Modifier.fillMaxWidth().padding(start = ((level - 1) * 16).dp)) {
+        ListItem(headlineContent = { Text(leaf) }, supportingContent = { Text("$branchCount$directText") }, leadingContent = { Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null) },
             modifier = Modifier.combinedClickable(onClick = { nav.navigate("categories/${Uri.encode(cat)}") }, onLongClick = { menu = true })
                 .semantics(mergeDescendants = true) {
-                    contentDescription = "Category $cat, $count. Double tap to open. Double tap and hold for actions."
+                    contentDescription = "Folder $leaf, level $level, $where, $branchCount$directText. Double tap to open. Double tap and hold for actions."
                     stateDescription = if (open) "Expanded" else "Collapsed"
                     role = Role.Button
                     customActions = actions.map { (label, act) -> CustomAccessibilityAction(label) { act(); true } }
@@ -366,6 +376,7 @@ fun CategoryRow(cat: String, feeds: List<FeedEntity>, open: Boolean, nav: NavCon
 @Composable
 fun HomeScreen(nav: NavController, vm: AppViewModel) {
     val feeds by vm.feeds.collectAsState(); val unread by vm.unreadCount.collectAsState()
+    val categoryRows by vm.folders.collectAsState()
     val pendingUpdate by vm.appUpdate.collectAsState()
     var menu by remember { mutableStateOf(false) }
     // Open by URL dialogs (desktop Open Article / Open Media by URL).
@@ -391,15 +402,21 @@ fun HomeScreen(nav: NavController, vm: AppViewModel) {
             pendingUpdate?.let { AppUpdateDialog(vm, it) }
             Text(stringResource(R.string.unread_articles, unread), Modifier.padding(16.dp).semantics { contentDescription = "$unread unread articles" })
             val views = listOf(Triple(stringResource(R.string.all_articles), "articles/all", Icons.AutoMirrored.Filled.List), Triple(stringResource(R.string.unread), "articles/unread", Icons.Filled.MarkEmailUnread), Triple(stringResource(R.string.read_articles), "articles/read", Icons.Filled.MarkEmailRead), Triple(stringResource(R.string.favorites), "articles/favorites", Icons.Filled.Star), Triple(stringResource(R.string.categories_and_labels), "categories", Icons.AutoMirrored.Filled.Label), Triple(stringResource(R.string.discover_sources), "discover", Icons.Filled.Explore), Triple(stringResource(R.string.video_search_title), "videosearch", Icons.Filled.OndemandVideo), Triple("YouTube home", "ythome", Icons.Filled.PlayCircle), Triple(stringResource(R.string.deleted_articles), "deleted", Icons.Filled.Delete), Triple(stringResource(R.string.feeds_with_errors), "errors", Icons.Filled.Error), Triple(stringResource(R.string.smart_folders), "smart", Icons.Filled.Folder), Triple(stringResource(R.string.filter_rules), "filters", Icons.Filled.FilterList), Triple(stringResource(R.string.podcast_episodes), "articles/podcasts", Icons.Filled.Podcasts), Triple(stringResource(R.string.player_title), "player", Icons.Filled.PlayCircle))
+            val folderTree = remember(feeds, categoryRows) { FolderTree.build(feeds, vm.repo.folders.pathsFromRows(categoryRows)) }
+            val visibleRows = remember(folderTree, expanded) { FolderTree.flattenVisible(folderTree, expanded) }
             LazyColumn {
                 items(views) { (label, route, icon) ->
                     ListItem(headlineContent = { Text(label) }, leadingContent = { Icon(icon, null) }, modifier = Modifier.clickable { nav.navigate(route) }.semantics { contentDescription = "Open $label"; role = Role.Button })
                     HorizontalDivider()
                 }
-                items(feeds.groupBy { it.category }.entries.toList()) { (cat, list) ->
-                    val open = cat in expanded
-                    CategoryRow(cat, list, open, nav, vm) { expanded = if (open) expanded - cat else expanded + cat }
-                    if (open) list.forEach { f -> FeedRow(f, cat, nav, vm) }
+                items(visibleRows, key = { row -> if (row is FolderNode) "folder-${row.encoded}" else "feed-${(row as FeedEntity).id}" }) { row ->
+                    if (row is FolderNode) {
+                        val open = row.encoded in expanded
+                        CategoryRow(row.encoded, row.branchFeeds, open, nav, vm, level = row.level, directCount = row.directFeeds.size) { expanded = if (open) expanded - row.encoded else expanded + row.encoded }
+                    } else {
+                        val f = row as FeedEntity
+                        FeedRow(f, FolderPath.display(f.category), nav, vm)
+                    }
                 }
             }
         }
@@ -667,33 +684,72 @@ fun CategoriesScreen(nav: NavController, vm: AppViewModel) {
     val ctx = LocalContext.current
     val feeds by vm.feeds.collectAsState()
     val all by remember { vm.repo.articles.observeAll() }.collectAsState(emptyList())
+    val categoryRows by vm.folders.collectAsState()
     val feedCat = feeds.associate { it.id to it.category }
-    val realCategories = remember(feeds) { feeds.map { it.category }.toSet() }
-    val names = remember(all, feeds) { val counts = mutableMapOf<String, Int>()
-        for (a in all) { val folder = a.folder ?: feedCat[a.feedId] ?: "Uncategorized"; counts[folder] = (counts[folder] ?: 0) + 1
-            for (l in a.labels.split(",").map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("__") }) counts["Label: $l"] = (counts["Label: $l"] ?: 0) + 1 }
+    // Folder branches first (empty folders included, descendant article
+    // counts), then labels. Rename/move/delete apply to branches.
+    val nodes = remember(feeds, categoryRows) { FolderTree.flattenAll(FolderTree.build(feeds, vm.repo.folders.pathsFromRows(categoryRows))) }
+    val labelCounts = remember(all) { val counts = mutableMapOf<String, Int>()
+        for (a in all) for (l in a.labels.split(",").map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("__") })
+            counts["Label: $l"] = (counts["Label: $l"] ?: 0) + 1
         counts.entries.sortedBy { it.key } }
-    // Rename/delete apply to real categories (labels are per-article data).
+    val branchCounts = remember(all, feeds, nodes) {
+        val eff = all.map { a -> a.folder?.takeIf { it.isNotBlank() }?.let { FolderPath.decode(it) } ?: FolderPath.decode(feedCat[a.feedId] ?: "Uncategorized") }
+        nodes.associate { node -> node to eff.count { FolderPath.isAtOrUnder(it, node.segments) } } }
     var renaming by remember { mutableStateOf<String?>(null) }; var renameText by remember { mutableStateOf("") }
     var deleting by remember { mutableStateOf<String?>(null) }
+    var moving by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }; var createText by remember { mutableStateOf("") }; var createParent by remember { mutableStateOf("") }
     Scaffold(topBar = { TopAppBar(title = { Text("Categories and Labels", Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
         Column(Modifier.padding(pad)) { LiveAnnouncer(vm)
-            if (names.isEmpty()) Text("No articles yet.", Modifier.padding(16.dp))
-            LazyColumn { items(names) { (name, count) ->
-                ActionListItem(name, "$count articles", "Category $name, $count articles", onOpen = { nav.navigate("categories/${Uri.encode(name)}") },
-                    actions = listOf("Open" to { nav.navigate("categories/${Uri.encode(name)}") }) +
-                        if (name in realCategories && !name.startsWith("Label: ")) listOf(
-                            "Rename category" to { renameText = name; renaming = name },
-                            "Delete category" to { deleting = name }) else emptyList())
-                HorizontalDivider() } }
+            Button(onClick = { createText = ""; createParent = ""; creating = true }, Modifier.fillMaxWidth().padding(16.dp).semantics { contentDescription = "New folder" }) { Text("New folder") }
+            if (nodes.isEmpty() && labelCounts.isEmpty()) Text("No folders or articles yet. Use New folder to create one.", Modifier.padding(16.dp))
+            LazyColumn {
+                items(nodes, key = { it.encoded }) { node ->
+                    val count = branchCounts[node] ?: 0
+                    val parentSegs = node.segments.dropLast(1)
+                    val where = if (parentSegs.isEmpty()) "top level" else "in ${FolderPath.display(parentSegs)}"
+                    ActionListItem(FolderPath.display(node.segments), "$count articles in branch",
+                        "Folder ${node.title}, level ${node.level}, $where, $count articles in branch. Double tap to open.",
+                        onOpen = { nav.navigate("categories/${Uri.encode(node.encoded)}") },
+                        actions = listOf("Open" to { nav.navigate("categories/${Uri.encode(node.encoded)}") }) +
+                            if (!node.isRootBucket) listOf(
+                                "Rename folder" to { renameText = node.title; renaming = node.encoded },
+                                "Move folder" to { moving = node.encoded },
+                                "Delete folder" to { deleting = node.encoded }) else emptyList())
+                    HorizontalDivider() }
+                items(labelCounts) { (name, count) ->
+                    ActionListItem(name, "$count articles", "Label category $name, $count articles", onOpen = { nav.navigate("categories/${Uri.encode(name)}") },
+                        actions = listOf("Open" to { nav.navigate("categories/${Uri.encode(name)}") }))
+                    HorizontalDivider() }
+            }
         }
     }
-    renaming?.let { old -> AlertDialog(onDismissRequest = { renaming = null }, title = { Text("Rename category") },
-        text = { OutlinedTextField(renameText, { renameText = it }, label = { Text("New name") }, modifier = Modifier.semantics { contentDescription = "New category name" }) },
-        confirmButton = { TextButton({ val n = renameText.trim(); renaming = null; if (n.isNotEmpty() && n != old) vm.renameCategory(old, n) }) { Text("Rename") } },
+    if (creating) AlertDialog(onDismissRequest = { creating = false }, title = { Text("New folder") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            OutlinedTextField(createText, { createText = it }, label = { Text("Folder name") }, singleLine = true, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "New folder name" })
+            Text("Parent folder", Modifier.padding(top = 12.dp).semantics { heading() })
+            TextButton(onClick = { createParent = "" }, Modifier.semantics { contentDescription = "Parent folder Top level" }) { Text("Top level" + if (createParent.isEmpty()) " (selected)" else "") }
+            nodes.filter { !it.isRootBucket }.forEach { p ->
+                TextButton(onClick = { createParent = p.encoded }, Modifier.semantics { contentDescription = "Parent folder ${FolderPath.display(p.segments)}" }) { Text(FolderPath.display(p.segments) + if (createParent == p.encoded) " (selected)" else "") } } } },
+        confirmButton = { TextButton({ val n = createText.trim(); creating = false; if (n.isNotEmpty()) vm.createFolder(createParent, n) }) { Text("Create") } },
+        dismissButton = { TextButton({ creating = false }) { Text("Cancel") } })
+    renaming?.let { old -> AlertDialog(onDismissRequest = { renaming = null }, title = { Text("Rename folder") },
+        text = { OutlinedTextField(renameText, { renameText = it }, label = { Text("New name") }, modifier = Modifier.semantics { contentDescription = "New folder name" }) },
+        confirmButton = { TextButton({ val n = renameText.trim(); renaming = null; if (n.isNotEmpty() && n != FolderPath.leafOf(old)) vm.renameCategory(old, n) }) { Text("Rename") } },
         dismissButton = { TextButton({ renaming = null }) { Text("Cancel") } }) }
-    deleting?.let { name -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete category $name?") },
-        text = { Text("Feeds in this category move to Uncategorized. Articles are kept.") },
+    moving?.let { oldEnc ->
+        val oldSegs = FolderPath.decode(oldEnc)
+        AlertDialog(onDismissRequest = { moving = null }, title = { Text("Move folder ${FolderPath.display(oldSegs)}") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Choose the new parent folder.", Modifier.semantics { contentDescription = "Choose the new parent folder for ${FolderPath.display(oldSegs)}" })
+                TextButton(onClick = { moving = null; vm.moveFolder(oldEnc, "") }, Modifier.semantics { contentDescription = "Move to Top level" }) { Text("Top level") }
+                nodes.filter { !it.isRootBucket && !FolderPath.isAtOrUnder(it.segments, oldSegs) }.forEach { p ->
+                    TextButton(onClick = { moving = null; vm.moveFolder(oldEnc, p.encoded) }, Modifier.semantics { contentDescription = "Move to ${FolderPath.display(p.segments)}" }) { Text(FolderPath.display(p.segments)) } } } },
+            confirmButton = { },
+            dismissButton = { TextButton({ moving = null }) { Text("Cancel") } }) }
+    deleting?.let { name -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete folder ${FolderPath.display(name)}?") },
+        text = { Text("Feeds directly in this folder move to Uncategorized. Subfolders move up one level with their feeds and articles. Articles are kept.") },
         confirmButton = { TextButton({ deleting = null; vm.deleteCategory(name) }) { Text("Delete") } },
         dismissButton = { TextButton({ deleting = null }) { Text("Cancel") } }) }
 }
@@ -705,9 +761,19 @@ fun CategoryArticlesScreen(nav: NavController, vm: AppViewModel, name: String) {
     val feeds by vm.feeds.collectAsState()
     val all by remember { vm.repo.articles.observeAll() }.collectAsState(emptyList())
     val feedCat = feeds.associate { it.id to it.category }
-    val matched = remember(all, name) { all.filter { a -> if (name.startsWith("Label: ")) name.removePrefix("Label: ") in a.labels.split(",").map { it.trim() } else (a.folder ?: feedCat[a.feedId] ?: "Uncategorized") == name } }
-    Scaffold(topBar = { TopAppBar(title = { Text(name, Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
-        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(matched, feeds, nav, vm, "No articles in $name", scopeKey = "category:$name") }
+    // A folder opens its whole branch: the article's effective folder (its
+    // filter-rule override, else its feed's category) must be at or under
+    // the opened path. Labels keep matching per article.
+    val isLabel = name.startsWith("Label: ")
+    val matched = remember(all, name, feeds) { all.filter { a ->
+        if (isLabel) name.removePrefix("Label: ") in a.labels.split(",").map { it.trim() }
+        else {
+            val eff = a.folder?.takeIf { it.isNotBlank() }?.let { FolderPath.decode(it) } ?: FolderPath.decode(feedCat[a.feedId] ?: "Uncategorized")
+            FolderPath.isAtOrUnder(eff, FolderPath.decode(name))
+        } } }
+    val title = if (isLabel) name else FolderPath.display(name)
+    Scaffold(topBar = { TopAppBar(title = { Text(title, Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
+        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(matched, feeds, nav, vm, "No articles in $title", scopeKey = "category:$name") }
     }
 }
 

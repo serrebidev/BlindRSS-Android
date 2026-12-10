@@ -41,6 +41,7 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("DELETE FROM articles WHERE isFavorite = 0 AND instr(labels, '__archive') = 0 AND date > 0 AND date < :cutoff") suspend fun deleteOlderThan(cutoff: Long)
     @Query("UPDATE articles SET folder = :folder WHERE id = :id") suspend fun setFolder(id: String, folder: String?)
     @Query("UPDATE articles SET folder = :newName WHERE folder = :oldName") suspend fun renameFolder(oldName: String, newName: String?)
+    @Query("SELECT DISTINCT folder FROM articles WHERE folder IS NOT NULL") suspend fun distinctFolders(): List<String>
     @Query("SELECT * FROM articles WHERE id = :id") fun observeById(id: String): Flow<ArticleEntity?>
     @Query("SELECT * FROM articles WHERE id = :id") suspend fun byId(id: String): ArticleEntity?
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertAll(items: List<ArticleEntity>): List<Long>
@@ -112,7 +113,13 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("DELETE FROM chapters WHERE articleId = :id") suspend fun deleteChapters(id: String)
     @Insert suspend fun insertChapters(c: List<ChapterEntity>)
     @Query("SELECT * FROM categories ORDER BY title") fun observeCategories(): Flow<List<CategoryEntity>>
-    @Insert suspend fun insertCategory(c: CategoryEntity)
+    @Insert suspend fun insertCategory(c: CategoryEntity): Long
+    @Query("SELECT * FROM categories ORDER BY title") suspend fun allCategories(): List<CategoryEntity>
+    @Query("SELECT * FROM categories WHERE title = :title AND (parentId = :parentId OR (parentId IS NULL AND :parentId IS NULL)) LIMIT 1") suspend fun categoryByTitleParent(title: String, parentId: Long?): CategoryEntity?
+    @Update suspend fun updateCategory(c: CategoryEntity)
+    @Query("DELETE FROM categories WHERE id = :id") suspend fun deleteCategoryById(id: Long)
+    @Query("SELECT DISTINCT target FROM filter_rules WHERE target IS NOT NULL") suspend fun ruleTargets(): List<String>
+    @Query("UPDATE filter_rules SET target = :newTarget WHERE target = :oldTarget") suspend fun renameRuleTarget(oldTarget: String, newTarget: String?)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun upsertPlayback(p: PlaybackStateEntity)
     @Query("SELECT * FROM playback_state WHERE articleId = :id") suspend fun playback(id: String): PlaybackStateEntity?
     @Query("DELETE FROM playback_state WHERE articleId = :id") suspend fun deletePlayback(id: String)
