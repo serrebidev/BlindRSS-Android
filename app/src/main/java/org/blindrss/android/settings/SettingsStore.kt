@@ -209,6 +209,8 @@ class SettingsStore(private val ctx: Context) {
     val readerQuotes = flag("reader_quotes", false)
     val readerLinkTargets = flag("reader_link_targets", false)
     val readerImageAlt = flag("reader_image_alt", false)
+    // Structured reader (headings, lists, tables, links): on by default.
+    val readerStructured = flag("reader_structured", true)
     // Groups.io API key (Settings > Sync), encrypted like the other keys:
     // unlocks member-only group archives in ForumText via api.groups.io.
     suspend fun groupsioApiKey(): String { val v = ctx.ds.data.first()[stringPreferencesKey("groupsio_key_enc")] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }

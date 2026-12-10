@@ -99,6 +99,8 @@
     <string name="offline">Offline</string>
     <string name="save_full_text_for_offline">Save full text for offline reading</string>
     <string name="reader_presentation">Reader presentation</string>
+    <string name="structured_reader">Structured reader</string>
+    <string name="reading_position_part">Part %1$d of %2$d</string>
     <string name="list_bullets">List bullets</string>
     <string name="quote_markers">Quote markers</string>
     <string name="link_targets">Link targets</string>

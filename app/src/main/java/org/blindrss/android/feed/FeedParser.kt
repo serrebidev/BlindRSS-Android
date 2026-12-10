@@ -229,27 +229,67 @@ object FullText {
             parent.remove()
         }
     }
-    // The Register: the real story is the <article> with the most paragraph
-    // text; emit its leaf p/li blocks, dropping a section-name kicker first.
-    private fun registerExtract(doc: org.jsoup.nodes.Document): List<Pair<String, String>>? {
-        val article = doc.select("article").maxByOrNull { a -> a.select("p").sumOf { it.text().trim().length } } ?: return null
-        val blocks = mutableListOf<Pair<String, String>>()
-        var firstP = -1
-        for (el in article.select("p, li")) {
-            if (el.select("p, li").isNotEmpty()) continue
-            val t = el.text().trim(); if (t.isBlank()) continue
-            if (el.tagName() == "p" && firstP < 0) firstP = blocks.size
-            if (blocks.lastOrNull()?.second != t) blocks += "p" to t
+    private val boilerRe = Regex("outdated browser|swipe or click|sign up|subscribe to|all rights reserved|cookie", RegexOption.IGNORE_CASE)
+    private val structuralTags = setOf("h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "table", "blockquote", "pre", "dl")
+    private data class Cand(val el: org.jsoup.nodes.Element, val tag: String, val text: String, val noise: Boolean)
+    // Top-level structural candidates in document order: a structural element
+    // is taken whole (never descended into, so a nested list, table or quote
+    // stays one candidate); containers are descended. Noise is decided here
+    // (short p, boilerplate p/heading) but applied only after the site strips
+    // have seen every candidate, exactly as the old text path did.
+    private fun structuralCandidates(root: org.jsoup.nodes.Element): List<Cand> {
+        val out = mutableListOf<Cand>()
+        fun walk(el: org.jsoup.nodes.Element, depth: Int) {
+            if (depth > 100) return
+            for (ch in el.children()) {
+                val t = ch.normalName()
+                when {
+                    t in StructuredArticle.skipTags -> {}
+                    t in structuralTags -> {
+                        val txt = ch.text().trim()
+                        if (txt.isNotEmpty()) {
+                            val noise = when {
+                                t == "p" -> txt.length < 25 || boilerRe.containsMatchIn(txt)
+                                t.startsWith("h") -> boilerRe.containsMatchIn(txt)
+                                else -> false
+                            }
+                            out += Cand(ch, t, txt, noise)
+                        }
+                    }
+                    else -> walk(ch, depth + 1)
+                }
+            }
         }
-        if (firstP in blocks.indices && blocks[firstP].second.lowercase() in registerKickers) blocks.removeAt(firstP)
-        return if (blocks.sumOf { it.second.length } >= 300) blocks else null
+        walk(root, 0)
+        return out
+    }
+    // Sanitized structural HTML for the candidates the site strips keep.
+    private fun emitStructured(cands: List<Cand>, host: String, url: String, dropNoise: Boolean): String {
+        val kept = stripIndices(cands.map { it.text }, host).toSet()
+        return cands.filterIndexed { i, c -> i in kept && (!dropNoise || !c.noise) }
+            .joinToString("") { StructuredArticle.sanitize(it.el, url) }
+    }
+    // The Register: the real story is the <article> with the most paragraph
+    // text; emit its structural candidates, dropping a section-name kicker.
+    private fun registerExtract(doc: org.jsoup.nodes.Document, url: String, host: String): String? {
+        val article = doc.select("article").maxByOrNull { a -> a.select("p").sumOf { it.text().trim().length } } ?: return null
+        val cands = structuralCandidates(article).toMutableList()
+        val firstP = cands.indexOfFirst { it.tag == "p" }
+        if (firstP >= 0 && cands[firstP].text.lowercase() in registerKickers) cands.removeAt(firstP)
+        return if (cands.sumOf { it.text.length } >= 300) emitStructured(cands, host, url, dropNoise = false) else null
     }
     // Site text strips on the extracted blocks (desktop site rules). A drop
     // regex removes any block it matches; a truncate regex removes its block
     // and every block after it. Never empties the article: if stripping would
     // leave nothing, the unstripped blocks win.
-    private fun stripBlocks(blocks: List<Pair<String, String>>, host: String): List<Pair<String, String>> {
-        if (host.isEmpty()) return blocks
+    private fun stripBlocks(blocks: List<Pair<String, String>>, host: String): List<Pair<String, String>> =
+        stripIndices(blocks.map { it.second }, host).map { blocks[it] }
+    // Index-preserving form of the site strips below: returns the positions
+    // that survive, so duplicate texts at different positions are kept or
+    // dropped by position (the old toSet() on texts lost that). Never empties
+    // a non-empty list.
+    private fun stripIndices(texts: List<String>, host: String): List<Int> {
+        if (host.isEmpty()) return texts.indices.toList()
         val drops = mutableListOf<Regex>(); val truncs = mutableListOf<Regex>()
         fun drop(p: String, dotAll: Boolean = false) { drops += if (dotAll) Regex(p, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)) else Regex(p, RegexOption.IGNORE_CASE) }
         fun trunc(p: String) { truncs += Regex(p, RegexOption.IGNORE_CASE) }
@@ -268,24 +308,19 @@ object FullText {
                 // Inline related-stories widget flattened to one line; a prose
                 // sentence mentioning the label mid-sentence does not match ^.
                 val inline = Regex("^\\s*more\\s+from\\s+sky\\s+news(?:\\s+entertainment)?\\s*[:–—-]\\s*\\S", RegexOption.IGNORE_CASE)
-                val kept = blocks.filterNot { inline.containsMatchIn(it.second) }
-                var out = if (kept.isNotEmpty()) kept else blocks
+                val kept = texts.indices.filterNot { inline.containsMatchIn(texts[it]) }
+                var out = if (kept.isNotEmpty()) kept else texts.indices.toList()
                 val footer = Regex("^\\s*more\\s+from\\s+sky\\s+news(?:\\s+entertainment)?\\s*[:–—-]?\\s*$", RegexOption.IGNORE_CASE)
-                val at = out.indexOfFirst { footer.matches(it.second) }
+                val at = out.indexOfFirst { footer.matches(texts[it]) }
                 if (at > 0) out = out.subList(0, at)
-                return if (out.isEmpty()) blocks else out
+                return if (out.isEmpty()) texts.indices.toList() else out
             }
-            else -> return blocks
+            else -> return texts.indices.toList()
         }
-        var out = blocks.filterNot { b -> drops.any { it.containsMatchIn(b.second) } }
-        val at = out.indexOfFirst { b -> truncs.any { it.containsMatchIn(b.second) } }
+        var out = texts.indices.filterNot { i -> drops.any { it.containsMatchIn(texts[i]) } }
+        val at = out.indexOfFirst { i -> truncs.any { it.containsMatchIn(texts[i]) } }
         if (at >= 0) out = out.subList(0, at)
-        return if (out.isEmpty()) blocks else out
-    }
-    private fun render(blocks: List<Pair<String, String>>): String {
-        val sb = StringBuilder()
-        for ((tag, t) in blocks) sb.append("<").append(tag).append(">").append(esc(t)).append("</").append(tag).append(">")
-        return sb.toString()
+        return if (out.isEmpty()) texts.indices.toList() else out
     }
     // Readability-style extraction: score containers by real paragraph text,
     // penalize link-heavy boilerplate, then emit headings/paragraphs in order.
@@ -298,7 +333,7 @@ object FullText {
         if (hostIs(host, "rebelnews.com")) doc.select("section.posts-profile").remove()
         if (hostIs(host, "thepostmillennial.com")) doc.select("section.contributions-container").remove()
         doc.select("script, style, nav, header, footer, aside, form, iframe, noscript, button, select, textarea").remove()
-        if (hostIs(host, "theregister.com", "theregister.co.uk")) registerExtract(doc)?.let { return render(stripBlocks(it, host)) }
+        if (hostIs(host, "theregister.com", "theregister.co.uk")) registerExtract(doc, url, host)?.let { return it }
         val candidates = doc.select("article, main, div, section")
         val scores = mutableMapOf<org.jsoup.nodes.Element, Double>()
         for (c in candidates) {
@@ -324,26 +359,23 @@ object FullText {
             if (inner != null) best = inner.key
         }
         val root: org.jsoup.nodes.Element = best ?: doc.body()
-        // Short and boilerplate lines are collected first and dropped after the
-        // site strips: a site's promo or related-stories marker ("More from
-        // Sky News", "Join ... Sign up") must reach stripBlocks to truncate there.
-        val raw = mutableListOf<Triple<String, String, Boolean>>()
-        val boiler = Regex("outdated browser|swipe or click|sign up|subscribe to|all rights reserved|cookie", RegexOption.IGNORE_CASE)
-        for (el in root.select("h1, h2, h3, p, li")) {
-            val t = el.text().trim()
-            if (t.isBlank()) continue
-            val noise = (el.tagName() == "p" && t.length < 25) || (el.tagName() == "li" && t.length < 20) || boiler.containsMatchIn(t)
-            val tag = if (el.tagName().startsWith("h")) "h2" else "p"
-            if (raw.lastOrNull()?.second != t) raw += Triple(tag, t, noise)
-        }
-        val keptText = stripBlocks(raw.map { it.first to it.second }, host).toSet()
-        val blocks = raw.filter { !it.third && (it.first to it.second) in keptText }.map { it.first to it.second }.toMutableList()
+        // Structural candidates (headings, paragraphs, whole lists, tables,
+        // quotes) are sanitized to structural HTML so the structured reader
+        // keeps the shape. Short and boilerplate lines are still collected
+        // first and only dropped after the site strips have seen them: a
+        // site's promo or related-stories marker ("More from Sky News") must
+        // reach stripIndices to truncate there. emitStructured applies the
+        // strips (by index, so duplicates survive by position) then noise.
+        val cands = structuralCandidates(root)
+        val keptN = stripIndices(cands.map { it.text }, host).toSet()
+        val keptText = cands.filterIndexed { i, c -> i in keptN && !c.noise }.sumOf { it.text.length }
         // If the winning container still hid the text, fall back to every decent paragraph.
-        if (blocks.sumOf { it.second.length } < 200) {
-            blocks.clear()
-            for (p in doc.select("p")) { val t = p.text().trim(); if (t.length >= 80) blocks += "p" to t }
+        if (keptText < 200) {
+            val fallback = doc.select("p").mapNotNull { p ->
+                val t = p.text().trim(); if (t.length >= 80) Cand(p, "p", t, false) else null }
+            return emitStructured(fallback, host, url, dropNoise = false)
         }
-        return render(stripBlocks(blocks, host))
+        return emitStructured(cands, host, url, dropNoise = true)
     }
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     // kind: "p" paragraph, "li" list item, "quote" blockquote.

@@ -110,7 +110,10 @@ an optional confirmation, and restore-last-view under Settings, Reading.
 
 Reader presentation switches (list bullets, quote markers, link targets,
 image descriptions) live in Settings, Reading, with a search-scope switch
-beside them. The Home menu opens articles and media by pasted URL. A
+beside them. The structured reader switch there is on by default: articles
+then keep their headings, numbered and bulleted lists, tables with row and
+column headings, and links you can activate. Turn it off for the plain
+paragraph reader. The Home menu opens articles and media by pasted URL. A
 podcast feed whose older episodes have vanished can recover them from the
 Wayback Machine with the history button on the feed's page. Edit Feed
 shows the feed's own description and can reset a custom title back to the
