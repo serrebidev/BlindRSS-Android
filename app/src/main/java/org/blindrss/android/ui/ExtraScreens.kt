@@ -50,7 +50,7 @@ fun YouTubeAccountScreen(nav: androidx.navigation.NavController, vm: AppViewMode
                         Modifier.semantics { contentDescription = "Import my YouTube subscriptions, currently ${if (importOn) "on" else "off"}" }) }
                 Text("New channels are added to this category. Existing feeds never move.")
                 OutlinedTextField(value = category, onValueChange = { category = it }, label = { Text("Subscription category") },
-                    Modifier.fillMaxWidth().semantics { contentDescription = "Subscription category" }, singleLine = true)
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Subscription category" }, singleLine = true)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Text("Also add imported channels to my provider account", Modifier.weight(1f))
                     Switch(checked = toProvider, onCheckedChange = { scope.launch { vm.repo.settings.setFlag("yt_add_to_provider", it) } },

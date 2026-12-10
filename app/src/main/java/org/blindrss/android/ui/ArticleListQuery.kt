@@ -2,6 +2,7 @@ package org.blindrss.android.ui
 
 import org.blindrss.android.data.ArticleEntity
 import java.text.Collator
+import kotlin.math.sign
 import java.util.Locale
 
 // Sort and filter model for article lists (issue #13), plus the pure

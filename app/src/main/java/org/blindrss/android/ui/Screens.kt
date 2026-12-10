@@ -28,6 +28,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import kotlinx.coroutines.flow.first
@@ -95,7 +96,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
                 // double tap toggles, there is no open action in this mode.
                 contentDescription = "$speech ${if (isSelected) "Selected." else "Not selected."} Double tap to ${if (isSelected) "remove from selection." else "select."}"
                 stateDescription = listOf(if (isSelected) "Selected" else "Not selected", if (a.isRead) "Read" else "Unread", if (a.isFavorite) "Favorite" else "Not favorite").joinToString(", ")
-                selected = isSelected
+                this.selected = isSelected
                 toggleableState = if (isSelected) ToggleableState.On else ToggleableState.Off
                 role = Role.Checkbox
                 customActions = listOf(
@@ -280,17 +281,17 @@ fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: Nav
             OutlinedButton(onClick = { selectedIdsList = displayed.map { it.id }.toSet(); vm.announce("${displayed.size} articles selected.") },
                 Modifier.semantics { contentDescription = "Select all ${displayed.size} articles in this list" }) { Text("Select all in list") }
             OutlinedButton(onClick = { selectedIdsList = emptySet(); vm.announce("Selection cleared.") },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Clear selection" }) { Text("Clear selection") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Clear selection" }) { Text("Clear selection") }
             Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetRead(items, true) },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles read" }) { Text("Mark selected read") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles read" }) { Text("Mark selected read") }
             Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetRead(items, false) },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles unread" }) { Text("Mark selected unread") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles unread" }) { Text("Mark selected unread") }
             Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetFavorite(items, true) },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Favorite ${effectiveSelected.size} selected articles" }) { Text("Favorite selected") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Favorite ${effectiveSelected.size} selected articles" }) { Text("Favorite selected") }
             Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetFavorite(items, false) },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Remove favorite from ${effectiveSelected.size} selected articles" }) { Text("Remove favorite from selected") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Remove favorite from ${effectiveSelected.size} selected articles" }) { Text("Remove favorite from selected") }
             Button(onClick = { askBulkDelete = true },
-                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Delete ${effectiveSelected.size} selected articles" }) { Text("Delete selected") }
+                enabled = effectiveSelected.isNotEmpty(), modifier = Modifier.semantics { contentDescription = "Delete ${effectiveSelected.size} selected articles" }) { Text("Delete selected") }
             OutlinedButton(onClick = { selecting = false; selectedIdsList = emptySet(); vm.announce("Selection mode exited. No articles selected.") },
                 Modifier.semantics { contentDescription = "Exit selection mode" }) { Text("Exit selection mode") }
         }

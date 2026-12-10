@@ -381,16 +381,12 @@ object Downloads {
     fun reasonText(code: Int): String = when (code) {
         DownloadManager.ERROR_UNKNOWN -> "an unknown error"
         DownloadManager.ERROR_FILE_ERROR -> "a file error (storage problem)"
-        DownloadManager.ERROR_NO_CONNECTION -> "no connection"
         DownloadManager.ERROR_HTTP_DATA_ERROR -> "a network data error"
-        DownloadManager.ERROR_TOO_MANY_DOWNLOADS -> "too many downloads at once"
         DownloadManager.ERROR_INSUFFICIENT_SPACE -> "not enough storage space"
         DownloadManager.ERROR_DEVICE_NOT_FOUND -> "the storage device was not found"
         DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "the file already exists"
         DownloadManager.ERROR_CANNOT_RESUME -> "the download could not resume"
-        DownloadManager.ERROR_CANCELED -> "the download was canceled"
         DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "the server refused the download"
-        DownloadManager.ERROR_UNHANDLED_REDIRECT -> "the server redirect could not be followed"
         else -> "error $code"
     }
 

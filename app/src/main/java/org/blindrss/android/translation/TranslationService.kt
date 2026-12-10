@@ -383,11 +383,13 @@ class ArticleTranslator(
 
     private suspend fun translateLong(text: String, config: TranslationConfig): String {
         if (text.isBlank()) return text
-        return TranslationChunking.chunkText(text).joinToString("") { chunk ->
+        val sb = StringBuilder()
+        for (chunk in TranslationChunking.chunkText(text)) {
             val out = service.translateChunk(chunk, config)
             if (out.isBlank()) throw TranslationException("The translation service returned an empty translation.")
-            out
+            sb.append(out)
         }
+        return sb.toString()
     }
 }
 

@@ -24,7 +24,7 @@ object OpmlTree {
         DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = false
             isXIncludeAware = false
-            isExpandEntityRefs = false
+            setExpandEntityReferences(false)
             fun feature(name: String, value: Boolean) {
                 try { setFeature(name, value) } catch (_: Exception) { }
             }

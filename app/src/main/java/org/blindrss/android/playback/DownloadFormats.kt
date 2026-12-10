@@ -176,7 +176,7 @@ object DownloadFormats {
                     "Video as served by the feed, ${ext.uppercase()} file. This enclosure has no other format."
                 else
                     "Audio as served by the feed, ${ext.uppercase()} file. This enclosure has no other format.")
-            return asServed to null
+            return listOf(asServed) to null
         }
         if (!isWebPage) return emptyList<DownloadPreset>() to
             "This article has no media link and is not a page yt-dlp or YouTube can resolve."
