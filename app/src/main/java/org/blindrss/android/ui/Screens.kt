@@ -300,8 +300,16 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val rQuotes by vm.repo.settings.readerQuotes.collectAsState(false)
                 val rLinks by vm.repo.settings.readerLinkTargets.collectAsState(false)
                 val rAlt by vm.repo.settings.readerImageAlt.collectAsState(false)
-                val blocks = remember(bodyHtml, rBullets, rQuotes, rLinks, rAlt) { org.blindrss.android.feed.FullText.blocksStyled(bodyHtml,
+                val styledBlocks = remember(bodyHtml, rBullets, rQuotes, rLinks, rAlt) { org.blindrss.android.feed.FullText.blocksStyled(bodyHtml,
                     org.blindrss.android.feed.FullText.Presentation(rBullets, rQuotes, rLinks, rAlt)) }
+                // Translation (Settings > Reading) works on the unstyled blocks and is
+                // only ever offered per article on demand, never automatic on open.
+                val origBlocks = remember(bodyHtml) { org.blindrss.android.feed.FullText.blocks(bodyHtml) }
+                val trState = rememberArticleTranslation()
+                LaunchedEffect(bodyHtml) { trState.reset() }
+                val blocks = if (trState.showingTranslated && trState.translatedBlocks != null)
+                    trState.translatedBlocks!!.withPresentation(org.blindrss.android.feed.FullText.Presentation(rBullets, rQuotes))
+                else styledBlocks
                 // Reading position, the desktop status bar's "Line X of Y" as
                 // an Android readout: the three fixed rows (title, buttons,
                 // fetch) precede the paragraph blocks in the list.
@@ -309,9 +317,14 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val firstVisible by remember { derivedStateOf { listState.firstVisibleItemIndex } }
                 val readingPos = (firstVisible - 2).coerceIn(1, maxOf(1, blocks.size))
                 LazyColumn(state = listState) {
-                    item { Text(a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (blocks.size > 1) Text(stringResource(R.string.reading_position, readingPos, blocks.size), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: paragraph $readingPos of ${blocks.size}" }) }
+                    item { Text(if (trState.showingTranslated && !trState.translatedTitle.isNullOrBlank()) trState.translatedTitle!! else a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (blocks.size > 1) Text(stringResource(R.string.reading_position, readingPos, blocks.size), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: paragraph $readingPos of ${blocks.size}" }) }
                     item { Row { Button(onClick = { vm.toggleFavorite(a) }, Modifier.semantics { contentDescription = if (a.isFavorite) "Remove favorite" else "Add favorite" }) { Text(if (a.isFavorite) stringResource(R.string.unfavorite) else stringResource(R.string.favorite)) }; Spacer(Modifier.width(8.dp)); Button(onClick = { vm.setRead(a, !a.isRead) }, Modifier.semantics { contentDescription = if (a.isRead) ctx.getString(R.string.mark_unread) else ctx.getString(R.string.mark_read) }) { Text(if (a.isRead) stringResource(R.string.mark_unread) else stringResource(R.string.mark_read)) }; if (a.mediaUrl != null) { Spacer(Modifier.width(8.dp)); Button(onClick = { vm.play(a); nav.navigate("player") }, Modifier.semantics { contentDescription = "Play media" }) { Text(stringResource(R.string.play)) } } } }
-                    item { Button(onClick = { loadingFull = true; vm.loadFullText(a) { t -> if (t != null) fullText = t; loadingFull = false } }, Modifier.semantics { contentDescription = "Fetch full article text" }) { Text(if (loadingFull) "Fetching full text..." else if (fullText != null) "Full text shown. Fetch again" else stringResource(R.string.fetch_full_text)) } }
+                    item { Column { Button(onClick = { loadingFull = true; vm.loadFullText(a) { t -> if (t != null) fullText = t; loadingFull = false } }, Modifier.semantics { contentDescription = "Fetch full article text" }) { Text(if (loadingFull) "Fetching full text..." else if (fullText != null) "Full text shown. Fetch again" else stringResource(R.string.fetch_full_text)) }
+                        val trEnabled by vm.repo.settings.translationEnabled.collectAsState(false)
+                        TranslationControls(enabledInSettings = trEnabled, busy = trState.busy, showingTranslated = trState.showingTranslated, hasTranslation = trState.translatedBlocks != null,
+                            onTranslateNow = { if (trState.translatedBlocks != null) { trState.showingTranslated = true; vm.announce("Showing translation") } else scope.launch { trState.translateNow(ctx, vm.repo.settings, a.title, origBlocks) { vm.announce(it) } } },
+                            onShowTranslatedChange = { trState.showingTranslated = it; vm.announce(if (it) "Showing translation" else "Showing original") },
+                            onReadTranslatedAloud = if (trState.showingTranslated) ({ trState.spokenText(a.title)?.let { vm.readAloudTranslated(a, it, trState.targetLanguage) } }) else null) } }
                     // Each paragraph is its own TalkBack stop with its real text.
                     // Do NOT set contentDescription here: it would replace the
                     // paragraph text TalkBack reads (the old "Article body" bug).

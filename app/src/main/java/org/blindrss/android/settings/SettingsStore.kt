@@ -173,6 +173,19 @@ class SettingsStore(private val ctx: Context) {
     // unlocks member-only group archives in ForumText via api.groups.io.
     suspend fun groupsioApiKey(): String { val v = ctx.ds.data.first()[stringPreferencesKey("groupsio_key_enc")] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }
     suspend fun setGroupsioApiKey(v: String) { ctx.ds.edit { it[stringPreferencesKey("groupsio_key_enc")] = if (v.isEmpty()) "" else encrypt(v) } }
+    // Article translation (Settings > Reading): opt-in, off by default. The
+    // per-provider API key is encrypted like every other secret here; an empty
+    // decrypt reads as "not configured" to the resolver.
+    val translationEnabled = flag("translation_enabled", false)
+    val translationProvider: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("translation_provider")] ?: "grok" }
+    val translationTarget: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("translation_target_language")] ?: "en" }
+    suspend fun translationApiKey(provider: String): String { val v = ctx.ds.data.first()[stringPreferencesKey("translation_key_${provider}_enc")] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }
+    fun translationModel(provider: String): Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("translation_model_$provider")] ?: "" }
+    suspend fun saveTranslation(enabled: Boolean, provider: String, target: String, model: String, apiKey: String) { ctx.ds.edit {
+        it[booleanPreferencesKey("translation_enabled")] = enabled; it[stringPreferencesKey("translation_provider")] = provider
+        it[stringPreferencesKey("translation_target_language")] = target.trim().ifBlank { "en" }
+        it[stringPreferencesKey("translation_model_$provider")] = model.trim()
+        it[stringPreferencesKey("translation_key_${provider}_enc")] = if (apiKey.isEmpty()) "" else encrypt(apiKey) } }
     // YouTube account (SmartTube-style device-code sign-in): the refresh
     // token and the scraped TV client constants, all encrypted.
     suspend fun youtubeRefreshToken(): String { val v = ctx.ds.data.first()[stringPreferencesKey("yt_refresh_enc")] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }
