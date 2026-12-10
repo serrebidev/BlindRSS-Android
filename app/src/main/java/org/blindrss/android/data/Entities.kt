@@ -17,12 +17,12 @@ data class DeletedArticleEntity(@PrimaryKey val id: String, val feedId: Long, va
 data class CategoryEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val title: String, val parentId: Long? = null)
 
 @Entity(tableName = "smart_folders")
-data class SmartFolderEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val query: String = "", val field: String = "title", val op: String = "contains", val value: String = "")
+data class SmartFolderEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val query: String = "", val field: String = "title", val op: String = "contains", val value: String = "", val matchMode: String = "all", val conditionsJson: String = "", val position: Int = 0)
 
 @Entity(tableName = "filter_rules")
 // action holds one action or a comma-separated ordered list (the desktop
 // pipeline); stop ends rule processing for the article after this rule.
-data class FilterRuleEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val field: String = "title", val op: String = "contains", val value: String = "", val action: String = "mark_read", val target: String? = null, val enabled: Boolean = true, val stop: Boolean = false)
+data class FilterRuleEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String, val field: String = "title", val op: String = "contains", val value: String = "", val action: String = "mark_read", val target: String? = null, val enabled: Boolean = true, val stop: Boolean = false, val matchMode: String = "all", val conditionsJson: String = "", val position: Int = 0, val labelTarget: String? = null)
 
 @Entity(tableName = "downloads")
 data class DownloadEntity(@PrimaryKey val articleId: String, val filePath: String, val downloadedAt: Long = System.currentTimeMillis())

@@ -400,51 +400,6 @@ fun ErrorsScreen(nav: NavController, vm: AppViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SmartFoldersScreen(nav: NavController, vm: AppViewModel) {
-    val ctx = LocalContext.current
-    var name by remember { mutableStateOf("") }; var value by remember { mutableStateOf("") }; var field by remember { mutableStateOf("title") }
-    val folders by remember { vm.repo.misc.observeSmart() }.collectAsState(emptyList())
-    val feeds by vm.feeds.collectAsState()
-    var selected by remember { mutableStateOf<SmartFolderEntity?>(null) }
-    Scaffold(topBar = { TopAppBar(title = { Text("Smart Folders", Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
-        Column(Modifier.padding(pad).padding(16.dp)) { LiveAnnouncer(vm)
-            OutlinedTextField(name, { name = it }, label = { Text("Folder name") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Smart folder name" })
-            OutlinedTextField(value, { value = it }, label = { Text("Contains text in $field") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Smart folder search text" })
-            Row { listOf("title", "content", "author").forEach { f -> FilterChip(field == f, { field = f }, { Text(f) }, modifier = Modifier.semantics { contentDescription = "Match field $f" }) } }
-            Button(onClick = { if (name.isNotBlank() && value.isNotBlank()) { val n = name; val v = value; val fl = field; kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { vm.repo.misc.insertSmart(SmartFolderEntity(name = n, field = fl, value = v)) } catch (_: Exception) {} }; name = ""; value = "" } }, Modifier.semantics { contentDescription = "Create smart folder" }) { Text("Create smart folder") }
-            LazyColumn { items(folders, key = { it.id }) { f -> ActionListItem(f.name, "${f.field} contains ${f.value}", "Smart folder ${f.name}, ${f.field} contains ${f.value}. Double tap to show results.", onOpen = { selected = f },
-                actions = listOf("Show results" to { selected = f }, "Delete smart folder" to { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { vm.repo.misc.deleteSmart(f) } catch (_: Exception) {} } })) } }
-            selected?.let { f -> Text("Results for ${f.name}", Modifier.semantics { heading() }); val matched by remember(f) { vm.repo.articles.smartMatch(f.field, f.value) }.collectAsState(emptyList()); ArticleList(matched, feeds, nav, vm, "No matching articles.") }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun FiltersScreen(nav: NavController, vm: AppViewModel) {
-    val ctx = LocalContext.current
-    var name by remember { mutableStateOf("") }; var value by remember { mutableStateOf("") }; var target by remember { mutableStateOf("") }
-    // A rule runs an ordered pipeline of actions (desktop semantics); pick
-    // any combination. Stop ends rule processing for matching articles.
-    var actions by remember { mutableStateOf(setOf("mark_read")) }; var stop by remember { mutableStateOf(false) }
-    val rules by remember { vm.repo.misc.observeRules() }.collectAsState(emptyList())
-    Scaffold(topBar = { TopAppBar(title = { Text("Filter Rules", Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
-        Column(Modifier.padding(pad).padding(16.dp)) { LiveAnnouncer(vm)
-            Text("Rules run on new articles as they arrive.", style = MaterialTheme.typography.bodyMedium)
-            OutlinedTextField(name, { name = it }, label = { Text("Rule name") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Rule name" })
-            OutlinedTextField(value, { value = it }, label = { Text("Title contains") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Rule match text, title contains" })
-            Row { listOf("mark_read" to "Mark read", "mark_favorite" to "Favorite", "delete" to "Delete", "move" to "Move", "label" to "Label", "skip_notification" to "Skip notify").forEach { (v, l) -> FilterChip(v in actions, { actions = if (v in actions) actions - v else actions + v }, { Text(l) }, modifier = Modifier.semantics { contentDescription = "Action $l" }) } }
-            if ("move" in actions || "label" in actions) OutlinedTextField(target, { target = it }, label = { Text(if ("move" in actions) "Move to category" else "Label name") }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = if ("move" in actions) "Move to category" else "Label name" })
-            Row(verticalAlignment = Alignment.CenterVertically) { Switch(stop, { stop = it }, Modifier.semantics { contentDescription = "Stop processing further rules" }); Text("Stop processing further rules") }
-            Button(onClick = { if (name.isNotBlank() && value.isNotBlank() && actions.isNotEmpty()) { val n = name; val v = value; val ac = listOf("mark_read", "mark_favorite", "delete", "move", "label", "skip_notification").filter { it in actions }.joinToString(","); val tg = target; val st = stop; kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { vm.repo.misc.insertRule(FilterRuleEntity(name = n, field = "title", op = "contains", value = v, action = ac, target = tg.ifBlank { null }, stop = st)) } catch (_: Exception) {} }; name = ""; value = ""; target = "" } }, Modifier.semantics { contentDescription = "Create filter rule" }) { Text("Create rule") }
-            LazyColumn { items(rules, key = { it.id }) { r -> ActionListItem(r.name, "title contains ${r.value} then ${r.action.replace(",", ", ")}${r.target?.let { " to $it" } ?: ""}${if (r.stop) ". Stop." else ""}", "Filter rule ${r.name}.", onOpen = null,
-                actions = listOf("Delete rule" to { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { vm.repo.misc.deleteRule(r) } catch (_: Exception) {} } })) } }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 fun AddFeedScreen(nav: NavController, vm: AppViewModel) {
     var url by remember { mutableStateOf("") }; var cat by remember { mutableStateOf("Uncategorized") }
     val ctx = LocalContext.current
