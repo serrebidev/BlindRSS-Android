@@ -124,13 +124,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var delayMs = dc.intervalSec.coerceAtLeast(5) * 1000L
             while (System.currentTimeMillis() < deadline) { kotlinx.coroutines.delay(delayMs)
                 val (tokens, err) = org.blindrss.android.feed.YouTubeAccount.pollToken(c, dc.deviceCode)
-                if (tokens != null) { repo.settings.saveYoutubeSession(tokens.refreshToken, c.id, c.secret, "YouTube account")
+                if (tokens != null) { repo.completeYouTubeSignIn(tokens, c)
                     ytSignIn.value = YtSignIn.Idle; announce("Signed in to YouTube"); return@launch }
                 if (err == "slow_down") delayMs += 5000
                 else if (err != "pending") { ytSignIn.value = YtSignIn.Failed("Sign-in failed: $err"); announce("YouTube sign-in failed"); return@launch } }
             ytSignIn.value = YtSignIn.Failed("The code expired. Try again.")
         } catch (e: Exception) { ytSignIn.value = YtSignIn.Failed(e.message ?: "Sign-in failed"); announce("YouTube sign-in failed: ${e.message}") } } }
-    fun signOutYouTube() { viewModelScope.launch { repo.settings.clearYoutubeSession(); ytSignIn.value = YtSignIn.Idle; announce("Signed out of YouTube") } }
+    fun signOutYouTube(removeAccountData: Boolean = true) { viewModelScope.launch { repo.signOutYouTube(removeAccountData); ytSignIn.value = YtSignIn.Idle; announce("Signed out of YouTube") } }
+    // Manual signed-in YouTube sync: recommendations always, subscription
+    // import only when the user opted in on the account screen.
+    fun syncYouTubeNow(importSubscriptions: Boolean, category: String) { viewModelScope.launch {
+        announce("Syncing your YouTube account")
+        try { repo.settings.setYtImportCategory(category); val r = repo.syncYouTubeAccount(importSubscriptions)
+            announce(buildString {
+                append("YouTube sync complete. ${r.recommendationsNew} new recommendations.")
+                if (importSubscriptions) append(" ${r.subscriptionsAdded} subscriptions added, ${r.subscriptionsAlreadyPresent} already present, ${r.subscriptionsSkippedKnown} skipped.")
+                if (r.failedChannels.isNotEmpty()) append(" ${r.failedChannels.size} channels failed: ${r.failedChannels.take(3).joinToString("; ")}")
+                r.subscriptionError?.let { append(" Subscription import failed: $it") }
+                if (r.unidentifiableExistingFeeds > 0) append(" ${r.unidentifiableExistingFeeds} existing YouTube feeds could not be matched by channel.")
+                if (r.missingChannelIds > 0) append(" ${r.missingChannelIds} recommendations had no channel.") })
+        } catch (e: Exception) { announce("YouTube sync failed: ${e.message}") } } }
     fun recoverArchive(f: FeedEntity) { viewModelScope.launch { announce("Checking the Wayback Machine for ${f.title}"); try { val n = repo.recoverArchive(f); announce("Recovered $n archived episodes for ${f.title}") } catch (e: Exception) { announce("Archive recovery failed: ${e.message}") } } }
     fun renameCategory(old: String, new: String) { viewModelScope.launch { repo.renameCategory(old, new); announce("Category renamed to $new") } }
     fun deleteCategory(name: String) { viewModelScope.launch { repo.deleteCategory(name); announce("Category $name deleted. Its feeds moved to Uncategorized.") } }

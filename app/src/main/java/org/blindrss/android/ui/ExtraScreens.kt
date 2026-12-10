@@ -33,9 +33,44 @@ fun YouTubeAccountScreen(nav: androidx.navigation.NavController, vm: AppViewMode
         Column(Modifier.padding(pad).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             LiveAnnouncer(vm)
             if (accountName.isNotBlank()) {
+                val scope = rememberCoroutineScope()
+                val importOn by vm.repo.settings.ytImportEnabled.collectAsState(false)
+                val periodicOn by vm.repo.settings.ytPeriodicSync.collectAsState(false)
+                val toProvider by vm.repo.settings.ytAddToProvider.collectAsState(false)
+                val storedCategory by vm.repo.settings.ytImportCategory.collectAsState("YouTube")
+                val lastStatus by vm.repo.settings.ytLastStatus.collectAsState("")
+                var category by remember { mutableStateOf("YouTube") }
+                LaunchedEffect(storedCategory) { category = storedCategory }
+                var removeData by remember { mutableStateOf(true) }
                 Text(stringResource(R.string.signed_in_to_youtube_recommendations))
+                Text("Recommendations appear in your feed list as a YouTube recommendations feed, with read and favorite state kept between syncs.")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("Import my YouTube subscriptions", Modifier.weight(1f))
+                    Switch(checked = importOn, onCheckedChange = { scope.launch { vm.repo.settings.setFlag("yt_import_enabled", it) } },
+                        Modifier.semantics { contentDescription = "Import my YouTube subscriptions, currently ${if (importOn) "on" else "off"}" }) }
+                Text("New channels are added to this category. Existing feeds never move.")
+                OutlinedTextField(value = category, onValueChange = { category = it }, label = { Text("Subscription category") },
+                    Modifier.fillMaxWidth().semantics { contentDescription = "Subscription category" }, singleLine = true)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("Also add imported channels to my provider account", Modifier.weight(1f))
+                    Switch(checked = toProvider, onCheckedChange = { scope.launch { vm.repo.settings.setFlag("yt_add_to_provider", it) } },
+                        Modifier.semantics { contentDescription = "Also add imported channels to my provider account, currently ${if (toProvider) "on" else "off"}" }) }
+                Text("Off keeps imported channels only on this device.")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("Refresh YouTube automatically", Modifier.weight(1f))
+                    Switch(checked = periodicOn, onCheckedChange = { scope.launch { vm.repo.settings.setFlag("yt_periodic_sync", it) } },
+                        Modifier.semantics { contentDescription = "Refresh YouTube automatically, currently ${if (periodicOn) "on" else "off"}" }) }
+                Text("When on, your subscriptions and recommendations are fetched from Google during the regular background refresh.")
+                if (lastStatus.isNotBlank()) Text(lastStatus)
+                Button(onClick = { vm.syncYouTubeNow(importOn, category) },
+                    Modifier.fillMaxWidth().semantics { contentDescription = "Sync YouTube now" }) { Text("Sync YouTube now") }
                 Button(onClick = { nav.navigate("ythome") }, Modifier.fillMaxWidth().semantics { contentDescription = ctx.getString(R.string.open_youtube_home) }) { Text(stringResource(R.string.youtube_home)) }
-                OutlinedButton(onClick = { vm.signOutYouTube() }, Modifier.fillMaxWidth().semantics { contentDescription = ctx.getString(R.string.sign_out_of_youtube) }) { Text(stringResource(R.string.sign_out)) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("Remove recommendations and import state on sign out", Modifier.weight(1f))
+                    Switch(checked = removeData, onCheckedChange = { removeData = it },
+                        Modifier.semantics { contentDescription = "Remove recommendations and import state on sign out, currently ${if (removeData) "on" else "off"}" }) }
+                Text("Channels already imported stay as normal feeds either way.")
+                OutlinedButton(onClick = { vm.signOutYouTube(removeData) }, Modifier.fillMaxWidth().semantics { contentDescription = ctx.getString(R.string.sign_out_of_youtube) }) { Text(stringResource(R.string.sign_out)) }
             } else when (val st = state) {
                 is AppViewModel.YtSignIn.Working -> Text(stringResource(R.string.contacting_google))
                 is AppViewModel.YtSignIn.Waiting -> {
@@ -63,7 +98,9 @@ fun YouTubeHomeScreen(nav: androidx.navigation.NavController, vm: AppViewModel) 
     var status by remember { mutableStateOf("Loading") }
     var recs by remember { mutableStateOf<List<VideoResult>>(emptyList()) }
     var subs by remember { mutableStateOf<List<VideoResult>>(emptyList()) }
-    LaunchedEffect(Unit) { try { val (r, s) = vm.repo.youtubeHome(); recs = r; subs = s; status = if (r.isEmpty() && s.isEmpty()) "Nothing returned. The sign-in may have expired." else "" }
+    LaunchedEffect(Unit) { try { val (r, s, missing) = vm.repo.youtubeHome(); recs = r; subs = s
+        status = (if (r.isEmpty() && s.isEmpty()) "Nothing returned. The sign-in may have expired." else "") +
+            if (missing > 0) " $missing videos did not include a channel, so they cannot be subscribed to from here." else ""
         catch (e: Exception) { status = "Could not load YouTube home: ${e.message}" } }
     Scaffold(topBar = { TopAppBar(title = { Text("YouTube home", Modifier.semantics { heading() }) },
         navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->

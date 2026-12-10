@@ -180,12 +180,39 @@ class SettingsStore(private val ctx: Context) {
         fun dec(k: String): String { val v = p[stringPreferencesKey(k)] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }
         return dec("yt_client_id_enc") to dec("yt_client_secret_enc") }
     val youtubeAccountName: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("yt_account_name")] ?: "" }
-    suspend fun saveYoutubeSession(refreshToken: String, clientId: String, clientSecret: String, accountName: String) { ctx.ds.edit {
+    suspend fun saveYoutubeSession(refreshToken: String, clientId: String, clientSecret: String, accountName: String, accountId: String = "") { ctx.ds.edit {
         it[stringPreferencesKey("yt_refresh_enc")] = if (refreshToken.isEmpty()) "" else encrypt(refreshToken)
         it[stringPreferencesKey("yt_client_id_enc")] = if (clientId.isEmpty()) "" else encrypt(clientId)
         it[stringPreferencesKey("yt_client_secret_enc")] = if (clientSecret.isEmpty()) "" else encrypt(clientSecret)
-        it[stringPreferencesKey("yt_account_name")] = accountName } }
-    suspend fun clearYoutubeSession() { ctx.ds.edit { it.remove(stringPreferencesKey("yt_refresh_enc")); it.remove(stringPreferencesKey("yt_client_id_enc")); it.remove(stringPreferencesKey("yt_client_secret_enc")); it.remove(stringPreferencesKey("yt_account_name")) } }
+        it[stringPreferencesKey("yt_account_name")] = accountName
+        // accountId is a hash, not a secret; a blank value (token rotation
+        // re-saves) keeps the stored one so the account scope survives.
+        if (accountId.isNotEmpty()) it[stringPreferencesKey("yt_account_id")] = accountId } }
+    suspend fun clearYoutubeSession() { ctx.ds.edit { it.remove(stringPreferencesKey("yt_refresh_enc")); it.remove(stringPreferencesKey("yt_client_id_enc")); it.remove(stringPreferencesKey("yt_client_secret_enc")); it.remove(stringPreferencesKey("yt_account_name")); it.remove(stringPreferencesKey("yt_account_id")) } }
+    // Stable per-account scope for the recommendations feed and import
+    // state (issue #14), derived from the refresh token at sign-in and
+    // kept across token rotations. No Room schema change.
+    val youtubeAccountId: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("yt_account_id")] ?: "" }
+    suspend fun saveYoutubeAccountId(id: String) { ctx.ds.edit { it[stringPreferencesKey("yt_account_id")] = id } }
+    // Opt-in subscription import and periodic YouTube refresh (both off by
+    // default), the category new channels land in, and last-sync markers.
+    val ytImportEnabled = flag("yt_import_enabled", false)
+    val ytPeriodicSync = flag("yt_periodic_sync", false)
+    val ytAddToProvider = flag("yt_add_to_provider", false)
+    val ytImportCategory: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("yt_import_category")]?.takeIf { c -> c.isNotBlank() } ?: "YouTube" }
+    suspend fun setYtImportCategory(v: String) { ctx.ds.edit { it[stringPreferencesKey("yt_import_category")] = v.trim().ifEmpty { "YouTube" } } }
+    val ytLastSync: Flow<Long> = ctx.ds.data.map { it[longPreferencesKey("yt_last_sync")] ?: 0L }
+    val ytLastStatus: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("yt_last_status")] ?: "" }
+    suspend fun setYtSyncState(at: Long, status: String) { ctx.ds.edit { it[longPreferencesKey("yt_last_sync")] = at; it[stringPreferencesKey("yt_last_status")] = status } }
+    // Every channel id an earlier enumeration saw and handled, so a feed
+    // the user deleted is not re-added by the next sync (desktop parity).
+    private val YT_KNOWN = stringSetPreferencesKey("yt_known_channels")
+    val ytKnownChannels: Flow<Set<String>> = ctx.ds.data.map { it[YT_KNOWN] ?: emptySet() }
+    suspend fun saveYtKnownChannels(ids: Set<String>) { ctx.ds.edit { it[YT_KNOWN] = ids } }
+    // Sign-out removal choice: drop account feed + import markers.
+    suspend fun clearYoutubeAccountData() { ctx.ds.edit {
+        it.remove(YT_KNOWN); it.remove(stringPreferencesKey("yt_last_status")); it.remove(longPreferencesKey("yt_last_sync"))
+        it.remove(booleanPreferencesKey("yt_expired_notified")) } }
     // Last content route, restored at launch (desktop remember-last-feed).
     val restoreLastView = flag("restore_last_view", true)
     val lastRoute: Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("last_route")] ?: "" }

@@ -81,7 +81,7 @@ class Repository(val ctx: Context) {
         return if (items.isEmpty()) null else VideoSearch.flatTitle(json).ifEmpty { url } to items
     }
     // With a provider signed in, the feed is subscribed on the server; Fever (no subscribe API) stays local.
-    suspend fun addFeed(urlInput: String, categoryInput: String = "Uncategorized", syncAfter: Boolean = true): FeedEntity = withContext(Dispatchers.IO) {
+    suspend fun addFeed(urlInput: String, categoryInput: String = "Uncategorized", syncAfter: Boolean = true, localOnly: Boolean = false): FeedEntity = withContext(Dispatchers.IO) {
         val category = categoryInput.trim().ifEmpty { "Uncategorized" }
         val url = resolveFeedUrl(urlInput)
         feeds.byUrl(url)?.let { existing ->
@@ -92,7 +92,7 @@ class Repository(val ctx: Context) {
             return@withContext existing
         }
         val listing = MediaSites.listingKind(url) != null
-        if (!listing) buildProvider()?.let { p ->
+        if (!listing && !localOnly) buildProvider()?.let { p ->
             val remote = if (p is MinifluxProvider) p.createOrFindFeed(url, category, moveExisting = syncAfter) else p.addFeed(url, category)
             remote?.let { rf ->
             if (syncAfter) syncWith(p) else feeds.insert(FeedEntity(url = rf.url.ifEmpty { url }, title = rf.title.ifEmpty { url }, category = rf.category, remoteId = rf.remoteId))
@@ -103,6 +103,9 @@ class Repository(val ctx: Context) {
         saveArticles(feed, parsed.articles); feed
     }
     suspend fun refreshFeed(feed: FeedEntity): Int = withContext(Dispatchers.IO) {
+        // The YouTube recommendations feed is refreshed from the signed-in
+        // account, never by fetching its reserved address.
+        if (YouTubeAccountSync.isRecFeed(feed.url)) return@withContext refreshRecFeed()
         try { val parsed = if (MediaSites.listingKind(feed.url) != null) fetchListingFeed(feed.url) else {
                 val xml = fetchFeed(feed.url) ?: run { feeds.markSuccess(feed.id, System.currentTimeMillis(), ""); return@withContext 0 }
                 val p = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
@@ -124,6 +127,12 @@ class Repository(val ctx: Context) {
         val title = titleInput.trim(); val category = categoryInput.trim().ifEmpty { "Uncategorized" }
         if (title.isEmpty()) throw java.io.IOException("Title is required")
         val cur = feeds.byId(f.id) ?: throw java.io.IOException("This feed no longer exists")
+        // The account feed's address is managed by the YouTube sign-in;
+        // only its title and category can be edited here.
+        if (YouTubeAccountSync.isRecFeed(cur.url)) {
+            if (urlInput.trim() != cur.url) throw java.io.IOException("The YouTube recommendations feed address cannot be changed")
+            feeds.update(cur.copy(title = title, category = category)); return@withContext
+        }
         cur.remoteId?.let { remote ->
             if (title != cur.title || category != cur.category) (buildProvider() ?: throw java.io.IOException("No provider signed in")).updateFeed(remote, cur.title, title, cur.category, category)
             feeds.update(cur.copy(title = title, category = category)); return@withContext
@@ -152,12 +161,19 @@ class Repository(val ctx: Context) {
     // Provider-owned feeds (remoteId set) come only from the provider, never fetched directly, so nothing doubles.
     // manual: also asks the provider's server to fetch its feeds first (Miniflux), so new items appear on the next sync.
     suspend fun refreshAll(manual: Boolean = false): RefreshResult = withContext(Dispatchers.IO) {
-        val local = feeds.all().filter { it.remoteId == null }; val gate = Semaphore(8)
+        val local = feeds.all().filter { it.remoteId == null && !YouTubeAccountSync.isRecFeed(it.url) }; val gate = Semaphore(8)
         val counts = coroutineScope { local.map { f -> async { gate.withPermit { try { refreshFeed(f) to f.muted } catch (_: Exception) { null } } } }.awaitAll() }
         var total = counts.sumOf { it?.first ?: 0 }; var notify = counts.sumOf { if (it == null || it.second) 0 else it.first }
         val p0 = buildProvider()
         if (manual) try { p0?.refreshServer() } catch (_: Exception) {}
         val err = p0?.let { p -> try { val (_, n, quiet) = syncWith(p); total += n; notify += n - quiet; null } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
+        // Optional periodic YouTube account refresh (opt-in setting):
+        // recommendations, plus subscription import when that is enabled.
+        // Failures are recorded for the account screen and never fail the
+        // whole refresh; an expired sign-in is flagged once for the worker.
+        if (settings.ytPeriodicSync.first() && settings.youtubeRefreshToken().isNotBlank()) {
+            try { val r = syncYouTubeAccount(settings.ytImportEnabled.first()); total += r.recommendationsNew }
+            catch (e: Exception) { recordYtFailure(e) } }
         automaticArchiveRecovery()
         trimFeeds()
         saveOfflineText()
@@ -166,7 +182,7 @@ class Repository(val ctx: Context) {
     }
     // Settings > Sync > Keep per feed: drop the oldest beyond the limit, favorites always kept.
     // Retention by age (Settings > Sync) drops non-favorites older than the cutoff.
-    private suspend fun trimFeeds() { val keep = settings.maxPerFeed.first(); if (keep > 0) for (f in feeds.all()) articles.trimFeed(f.id, keep)
+    private suspend fun trimFeeds() { val keep = settings.maxPerFeed.first(); if (keep > 0) for (f in feeds.all()) if (!YouTubeAccountSync.isRecFeed(f.url)) articles.trimFeed(f.id, keep)
         val days = settings.retentionDays.first(); if (days > 0) articles.deleteOlderThan(System.currentTimeMillis() - days * 86_400_000L) }
     private suspend fun saveArticles(feed: FeedEntity, all: List<ParsedArticle>, recovered: Boolean = false): Int {
         // With a per-feed limit, a long feed only contributes its newest items, so trimmed ones never return as new.
@@ -324,18 +340,128 @@ class Repository(val ctx: Context) {
         } catch (_: Exception) { } // recovery must never fail a refresh
     }
     // YouTube account: access tokens are refreshed from the stored refresh
-    // token and cached in memory for the session.
-    @Volatile private var ytAccessCache: Pair<String, Long>? = null
+    // token and cached in memory for the session, keyed to the account.
+    // The refresh token is checked FIRST: after sign-out (or an account
+    // switch in this process) the cache must never serve the old token.
+    @Volatile private var ytAccessCache: Triple<String, Long, String>? = null
+    private fun ytAccountKeyFor(refreshToken: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(refreshToken.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(32) }
+    suspend fun youtubeAccountId(): String {
+        settings.youtubeAccountId.first().takeIf { it.isNotBlank() }?.let { return it }
+        val refresh = settings.youtubeRefreshToken(); if (refresh.isBlank()) return ""
+        val id = ytAccountKeyFor(refresh); settings.saveYoutubeAccountId(id); return id }
     suspend fun youtubeAccessToken(): String {
-        ytAccessCache?.let { (token, at) -> if (System.currentTimeMillis() - at < 50 * 60_000L) return token }
-        val refresh = settings.youtubeRefreshToken(); if (refresh.isBlank()) throw java.io.IOException("Not signed in to YouTube")
+        val refresh = settings.youtubeRefreshToken()
+        if (refresh.isBlank()) { ytAccessCache = null; throw java.io.IOException("Not signed in to YouTube") }
+        val account = youtubeAccountId()
+        ytAccessCache?.let { (token, at, acct) -> if (acct == account && System.currentTimeMillis() - at < 50 * 60_000L) return token }
         val (id, secret) = settings.youtubeClientConstants()
         val tokens = YouTubeAccount.refresh(YouTubeAccount.ClientConstants(id, secret), refresh)
         if (tokens.refreshToken.isNotBlank() && tokens.refreshToken != refresh)
-            settings.saveYoutubeSession(tokens.refreshToken, id, secret, settings.youtubeAccountName.first())
-        ytAccessCache = tokens.accessToken to System.currentTimeMillis(); return tokens.accessToken }
-    suspend fun youtubeHome(): Pair<List<VideoResult>, List<VideoResult>> { val t = youtubeAccessToken()
-        return YouTubeAccount.browse(t, "FEwhat_to_watch") to YouTubeAccount.browse(t, "FEsubscriptions") }
+            settings.saveYoutubeSession(tokens.refreshToken, id, secret, settings.youtubeAccountName.first(), account)
+        ytAccessCache = Triple(tokens.accessToken, System.currentTimeMillis(), account); return tokens.accessToken }
+    // Sign-in completed: scope everything to the new account. Switching
+    // accounts removes the previous account's recommendations feed (its
+    // articles included) so the two accounts never merge.
+    suspend fun completeYouTubeSignIn(tokens: YouTubeAccount.Tokens, c: YouTubeAccount.ClientConstants) {
+        val newAccount = ytAccountKeyFor(tokens.refreshToken)
+        val oldAccount = settings.youtubeAccountId.first()
+        if (oldAccount.isNotBlank() && oldAccount != newAccount) removeRecFeeds()
+        ytAccessCache = null
+        settings.saveYoutubeSession(tokens.refreshToken, c.id, c.secret, "YouTube account", newAccount)
+        settings.setFlag("yt_expired_notified", false); settings.setFlag("yt_expired_pending", false) }
+    suspend fun signOutYouTube(removeAccountData: Boolean) {
+        ytAccessCache = null
+        if (removeAccountData) { removeRecFeeds(); settings.clearYoutubeAccountData() }
+        settings.clearYoutubeSession() }
+    private suspend fun removeRecFeeds() { for (f in feeds.all().filter { YouTubeAccountSync.isRecFeed(it.url) }) { articles.deleteByFeed(f.id); feeds.delete(f) } }
+    private suspend fun ensureRecFeed(accountId: String): FeedEntity {
+        val url = YouTubeAccountSync.recFeedUrl(accountId)
+        val category = settings.ytImportCategory.first()
+        feeds.byUrl(url)?.let { return it }
+        // A feed for a different account never survives an account switch.
+        removeRecFeeds()
+        val id = feeds.insert(FeedEntity(url = url, title = YouTubeAccountSync.REC_TITLE, category = category, description = "Recommendations from your signed-in YouTube account.", siteTitle = YouTubeAccountSync.REC_TITLE, muted = true))
+        return feeds.byId(id)!! }
+    private suspend fun recordYtFailure(e: Exception) {
+        val msg = e.message ?: e.javaClass.simpleName
+        settings.setYtSyncState(settings.ytLastSync.first(), "YouTube sync failed: $msg")
+        if (msg.contains("sign-in expired", ignoreCase = true) || msg.contains("invalid_grant", ignoreCase = true))
+            settings.setFlag("yt_expired_pending", true) }
+    // Transient YouTube home (recommendations + subscriptions shelf) for
+    // the account screen; the third value counts videos with no channel id.
+    suspend fun youtubeHome(): Triple<List<VideoResult>, List<VideoResult>, Int> { val t = youtubeAccessToken()
+        val recs = YouTubeAccount.browseVideosPaged(t, "FEwhat_to_watch", maxPages = 1)
+        val subs = YouTubeAccount.parseBrowseDetailed(YouTubeAccount.browseRaw(t, "FEsubscriptions"), System.currentTimeMillis())
+        return Triple(recs.videos, subs.videos, recs.missingChannelIds + subs.missingChannelIds) }
+    private suspend fun refreshRecFeed(): Int = syncYouTubeAccount(importSubscriptions = false).recommendationsNew
+    // One signed-in YouTube sync: recommendations into the account-scoped
+    // feed (persistent read/favorite state, tombstones honored, muted so
+    // it never drives notifications), then optionally the opt-in
+    // subscription import into the chosen category. Import never moves
+    // existing feeds, never deletes anything a browse result disputes,
+    // and only marks a channel known once it is added or already present,
+    // so a failed import is resumable by syncing again.
+    suspend fun syncYouTubeAccount(importSubscriptions: Boolean): YtSyncResult = withContext(Dispatchers.IO) {
+        val token = youtubeAccessToken()
+        val accountId = youtubeAccountId()
+        if (accountId.isBlank()) throw java.io.IOException("Not signed in to YouTube")
+        val feed = ensureRecFeed(accountId)
+        val now = System.currentTimeMillis()
+        val recs = YouTubeAccount.browseVideosPaged(token, "FEwhat_to_watch", maxPages = 3)
+        val rules = misc.enabledRules(); val deleted = misc.deletedIds().toHashSet()
+        val entities = recs.videos.mapIndexedNotNull { position, v ->
+            val videoId = YouTubeAccountSync.videoIdOfWatchUrl(v.url) ?: return@mapIndexedNotNull null
+            val id = FeedParser.stableId(feed.url, videoId)
+            if (id in deleted) return@mapIndexedNotNull null
+            // A real publish time from the renderer wins; otherwise this is
+            // an explicit first-seen date, ordered so YouTube's order holds.
+            val date = if (v.uploadDateMs > 0) v.uploadDateMs else now - position * 1_000L
+            val base = ArticleEntity(id, feed.id, v.title, v.url, "", "", date, v.uploader, mediaUrl = null, mediaType = "video/youtube")
+            applyRules(base, rules)?.let { a -> a.copy(labels = (a.labels.split(",") + "__yt_rec" + "__no_notify").filter { it.isNotBlank() }.distinct().joinToString(",")) } }
+        val rows = articles.insertAll(entities)
+        val newCount = entities.zip(rows).count { it.second != -1L }
+        // Recommendations churn: drop rows no longer recommended (favorites
+        // stay, as on desktop), so the feed is the current snapshot plus
+        // what the user starred. Read state of survivors is untouched.
+        val currentIds = entities.map { it.id }.toSet()
+        for (row in articles.byFeed(feed.id)) if (row.id !in currentIds && !row.isFavorite) articles.deleteById(row.id)
+        feeds.markSuccess(feed.id, now, feed.title)
+        var result = YtSyncResult(recommendationsNew = newCount, recommendationsShown = entities.size,
+            missingChannelIds = recs.missingChannelIds, accountId = accountId)
+        if (importSubscriptions) {
+            var subError: String? = null
+            try {
+                val enumeration = YouTubeAccount.enumerateChannels(token)
+                val known = settings.ytKnownChannels.first()
+                val plan = YouTubeAccountSync.planImport(enumeration.channels, feeds.all().map { it.url }, known)
+                val category = settings.ytImportCategory.first()
+                val toProvider = settings.ytAddToProvider.first()
+                val handledIds = enumeration.channels.map { it.id }.toSet() - plan.toAdd.map { it.id }.toSet()
+                val failures = mutableListOf<String>(); val addedIds = mutableSetOf<String>()
+                val gate = Semaphore(4)
+                coroutineScope { plan.toAdd.map { ch -> async { gate.withPermit {
+                    val feedUrl = YouTubeAccountSync.channelFeedUrl(ch.id)
+                    if (feedUrl == null) { synchronized(failures) { failures += "${ch.title}: invalid channel id" }; return@withPermit }
+                    try { addFeed(feedUrl, category, syncAfter = false, localOnly = !toProvider); synchronized(addedIds) { addedIds += ch.id } }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { synchronized(failures) { failures += "${ch.title}: ${e.message ?: e.javaClass.simpleName}" } }
+                } } }.awaitAll() }
+                settings.saveYtKnownChannels(known + handledIds + addedIds)
+                result = result.copy(subscriptionsFound = enumeration.channels.size, subscriptionsAdded = addedIds.size,
+                    subscriptionsAlreadyPresent = plan.alreadyPresent, subscriptionsSkippedKnown = plan.skippedKnown,
+                    unidentifiableExistingFeeds = plan.unidentifiableExisting, failedChannels = failures)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { subError = e.message ?: e.javaClass.simpleName }
+            if (subError != null) result = result.copy(subscriptionError = subError)
+        }
+        val status = buildString {
+            append("Recommendations synced: ${result.recommendationsShown} shown, ${result.recommendationsNew} new.")
+            if (importSubscriptions) append(" Subscriptions: ${result.subscriptionsFound} found, ${result.subscriptionsAdded} added, ${result.subscriptionsAlreadyPresent} already present.")
+            result.subscriptionError?.let { append(" Subscription import failed: $it") } }
+        settings.setYtSyncState(now, status); settings.setFlag("yt_expired_pending", false)
+        result }
     // Open Article by URL: fetch a page and extract its readable text.
     suspend fun openUrlArticle(url: String): Pair<String, String> = withContext(Dispatchers.IO) {
         val html = fetchArticleHtml(url)
@@ -352,7 +478,7 @@ class Repository(val ctx: Context) {
     suspend fun renameCategory(old: String, new: String) = withContext(Dispatchers.IO) { feeds.renameCategory(old, new); articles.renameFolder(old, new) }
     suspend fun deleteCategory(name: String) = withContext(Dispatchers.IO) { feeds.renameCategory(name, "Uncategorized"); articles.renameFolder(name, null) }
     suspend fun markAllRead() = withContext(Dispatchers.IO) { articles.markAllRead(); try { buildProvider()?.markAllRead() } catch (_: Exception) {} }
-    suspend fun exportOpml(): String { val list = feeds.all().map { it.title to (it.url to it.category) }; return Opml.write(list) }
+    suspend fun exportOpml(): String { val list = feeds.all().filter { !YouTubeAccountSync.isRecFeed(it.url) }.map { it.title to (it.url to it.category) }; return Opml.write(list) }
     suspend fun fullText(a: ArticleEntity): String {
         if (OFFLINE in a.labels.split(",")) return a.content
         // Miniflux can extract server-side; prefer it for Miniflux-synced articles.

@@ -14,6 +14,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         return try {
             val r = repo.refreshAll()
             if (r.toNotify > 0 && repo.settings.notifyNew.first()) notifyNew(applicationContext, r.toNotify)
+            // An expired YouTube sign-in surfaces once, not on every run.
+            if (repo.settings.flag("yt_expired_pending", false).first() && !repo.settings.flag("yt_expired_notified", false).first()) {
+                notifyYouTubeSignIn(applicationContext); repo.settings.setFlag("yt_expired_notified", true) }
             // Retry only when nothing worked at all (likely offline); one broken feed must not cause endless retries.
             if (r.nothingWorked) Result.retry() else Result.success()
         } catch (_: Exception) { Result.retry() }
@@ -28,6 +31,13 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
             WorkManager.getInstance(ctx).enqueueUniquePeriodicWork("blindrss-sync", ExistingPeriodicWorkPolicy.UPDATE, req)
         }
     }
+}
+fun notifyYouTubeSignIn(ctx: Context) {
+    val nm = ctx.getSystemService(NotificationManager::class.java)
+    if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("new_articles", "New articles", NotificationManager.IMPORTANCE_DEFAULT))
+    val n = NotificationCompat.Builder(ctx, "new_articles").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("BlindRSS").setContentText("Your YouTube sign-in expired. Sign in again in the YouTube account screen.").setAutoCancel(true)
+        .setContentIntent(android.app.PendingIntent.getActivity(ctx, 0, android.content.Intent(ctx, org.blindrss.android.MainActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP), android.app.PendingIntent.FLAG_IMMUTABLE)).build()
+    try { nm.notify(1002, n) } catch (_: SecurityException) {}
 }
 fun notifyNew(ctx: Context, count: Int) {
     val nm = ctx.getSystemService(NotificationManager::class.java)
