@@ -18,7 +18,9 @@ object Ytdl {
     fun uriFor(pageUrl: String): Uri = Uri.parse("$SCHEME:$pageUrl")
     private var ready = false
     // Stream addresses expire after a few hours; reuse them for 1 hour.
-    private val streams = ConcurrentHashMap<String, Pair<String, Long>>()
+    // Keyed by page URL plus preset: an audio choice and a video choice for
+    // the same page must never collide in one cache slot.
+    private val streams = ConcurrentHashMap<String, Pair<ResolvedMedia, Long>>()
 
     @Synchronized private fun init(ctx: Context) {
         if (!supported()) throw IOException("Playing from web pages needs Android 11 or newer on a 64-bit device")
@@ -85,13 +87,61 @@ object Ytdl {
     // YouTube goes through InnerTube first (no yt-dlp, any device); yt-dlp is the fallback.
     fun streamUrlBlocking(ctx: Context, pageUrl: String): String {
         YouTubeInnertube.streamUrl(pageUrl)?.let { return it }
-        streams[pageUrl]?.let { (url, at) -> if (System.currentTimeMillis() - at < 3_600_000L) return url }
+        val key = DownloadFormats.cacheKey(pageUrl, DownloadFormats.DEFAULT_PRESET)
+        streams[key]?.let { (fmt, at) -> if (System.currentTimeMillis() - at < 3_600_000L) return fmt.url }
         init(ctx)
         val req = YoutubeDLRequest(pageUrl).addOption("-f", "bestaudio[ext=m4a]/bestaudio/best[acodec!=none]")
             .addOption("--get-url").addOption("--no-playlist").addOption("--no-warnings")
         val res = try { YoutubeDL.execute(req) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
         val url = res.out.lines().firstOrNull { it.startsWith("http") } ?: throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No audio found on this page")
-        streams[pageUrl] = url to System.currentTimeMillis()
+        val ext = DownloadFormats.deriveExt(url, null)
+        streams[key] = ResolvedMedia(url, ext, DownloadFormats.mimeFor(url, null), DownloadKind.AUDIO,
+            DownloadFormats.DEFAULT_PRESET) to System.currentTimeMillis()
         return url
+    }
+
+    // Typed audio format for a page (URL, real extension, MIME, headers,
+    // size), for downloads and casting. YouTube goes through InnerTube's
+    // typed pick first; other pages use yt-dlp's info JSON format list.
+    // Throws IOException with an honest reason when nothing resolves.
+    fun audioFormatBlocking(ctx: Context, pageUrl: String): ResolvedMedia {
+        YouTubeInnertube.bestAudioFormat(pageUrl)?.let { return it }
+        val key = DownloadFormats.cacheKey(pageUrl, DownloadFormats.DEFAULT_PRESET)
+        streams[key]?.let { (fmt, at) -> if (System.currentTimeMillis() - at < 3_600_000L) return fmt }
+        if (!supported()) throw IOException("No audio stream could be resolved for this page on this device")
+        val fmt = DownloadFormats.pickAudioFromInfo(org.json.JSONObject(infoJsonBlocking(ctx, pageUrl)))
+            ?: throw IOException("No audio found on this page")
+        streams[key] = fmt to System.currentTimeMillis()
+        return fmt
+    }
+
+    // Download with yt-dlp itself: format selection, merging separate
+    // video+audio streams, and MP3 re-encoding all happen inside yt-dlp
+    // with the bundled FFmpeg, so the file's extension is whatever yt-dlp
+    // actually wrote. Downloads into a fresh subdirectory of [outDir] and
+    // returns the single media file produced; the caller moves it into
+    // place and removes the subdirectory. Blocking; call off the main thread.
+    fun downloadBlocking(ctx: Context, pageUrl: String, preset: DownloadPreset, outDir: java.io.File): java.io.File {
+        init(ctx)
+        val dir = java.io.File(outDir, "ytdl-" + System.currentTimeMillis() + "-" + kotlin.random.Random.nextInt(1_000_000))
+        if (!dir.mkdirs()) throw IOException("Could not create the download folder")
+        val req = YoutubeDLRequest(pageUrl).addOption("-f", preset.selector)
+            .addOption("--no-playlist").addOption("--no-warnings")
+            .addOption("-o", java.io.File(dir, "file.%(ext)s").absolutePath)
+        if (preset.kind == DownloadKind.AUDIO) {
+            req.addOption("-x").addOption("--audio-format", if (preset.mp3Kbps != null) "mp3" else "best")
+            preset.mp3Kbps?.let { req.addOption("--audio-quality", "${it}K") }
+        } else {
+            req.addOption("--merge-output-format", "mp4")
+        }
+        try {
+            YoutubeDL.getInstance().execute(req, null, null)
+        } catch (e: Exception) {
+            dir.deleteRecursively()
+            throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp download failed", e)
+        }
+        val file = dir.listFiles()?.filter { it.isFile && it.length() > 0 }?.maxByOrNull { it.lastModified() }
+        if (file == null) { dir.deleteRecursively(); throw IOException("yt-dlp produced no file for this page and format") }
+        return file
     }
 }

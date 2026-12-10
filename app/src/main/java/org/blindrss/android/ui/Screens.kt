@@ -57,6 +57,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
     // Optional delete confirmation (Settings > Sync > Delete behaviour).
     val confirmDelete by vm.repo.settings.confirmDelete.collectAsState(false)
     var askDelete by remember { mutableStateOf(false) }
+    var askFormat by remember { mutableStateOf(false) }
     val doDelete = { if (confirmDelete) askDelete = true else vm.deleteArticle(a) }
     val downloaded = a.id in vm.downloadedIds.collectAsState().value
     val playable = vm.canPlay(a)
@@ -88,7 +89,8 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
                 CustomAccessibilityAction("Play") { vm.play(a); true },
                 CustomAccessibilityAction("Play next") { vm.playNext(a); true },
                 CustomAccessibilityAction("Add to Up next") { vm.enqueue(a); true },
-                if (downloaded) CustomAccessibilityAction("Delete download") { vm.deleteDownload(a); true } else CustomAccessibilityAction("Download episode") { vm.download(a); true }
+                if (downloaded) CustomAccessibilityAction("Delete download") { vm.deleteDownload(a); true } else CustomAccessibilityAction("Download episode") { vm.download(a); true },
+                CustomAccessibilityAction("Download as") { askFormat = true; true }
             ) else emptyList())
         }.combinedClickable(onClick = { onOpen() }, onLongClick = { menu = true })) {
             Column(Modifier.padding(12.dp)) {
@@ -107,6 +109,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
                 DropdownMenuItem({ Text("Add to Up next") }, { menu = false; vm.enqueue(a) })
                 if (downloaded) DropdownMenuItem({ Text("Delete download") }, { menu = false; vm.deleteDownload(a) })
                 else DropdownMenuItem({ Text("Download episode") }, { menu = false; vm.download(a) })
+                DropdownMenuItem({ Text("Download as...") }, { menu = false; askFormat = true })
             }
             DropdownMenuItem({ Text("Open externally") }, { menu = false; vm.openInBrowser(ctx, a) })
             DropdownMenuItem({ Text("Read in app") }, { menu = false; onReadInApp() })
@@ -119,6 +122,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
     if (askDelete) AlertDialog(onDismissRequest = { askDelete = false }, title = { Text("Delete this article?") }, text = { Text(a.title) },
         confirmButton = { TextButton({ askDelete = false; vm.deleteArticle(a) }) { Text("Delete") } },
         dismissButton = { TextButton({ askDelete = false }) { Text("Cancel") } })
+    if (askFormat) DownloadAsDialog(vm, a) { askFormat = false }
 }
 
 @Composable

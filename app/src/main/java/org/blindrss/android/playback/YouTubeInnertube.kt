@@ -25,8 +25,9 @@ object YouTubeInnertube {
     private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
     private val random = SecureRandom()
-    // Reuse a URL while under 3 h old and over 10 min before its expire=.
-    private val cache = ConcurrentHashMap<String, Pair<String, Long>>()
+    // Reuse a resolved format while under 3 h old and over 10 min before its
+    // expire=. Keyed by video id plus preset so kinds never collide.
+    private val cache = ConcurrentHashMap<String, Pair<ResolvedMedia, Long>>()
     @Volatile private var visitor: Pair<String, Long>? = null
 
     private fun nonce(n: Int) = String(CharArray(n) { ALPHABET[random.nextInt(ALPHABET.length)] })
@@ -78,36 +79,59 @@ object YouTubeInnertube {
         }
     }
 
-    // Best audio URL in one player response, or null. Original-language track over AI dubs, normal over DRC
-    // audio, then AAC/m4a (what downloads save as and what every Android decoder plays), then bitrate.
-    fun pickAudioUrl(id: String, cpn: String, data: JSONObject): String? {
+    // Best audio format JSON in one player response, or null. Original-language track over AI dubs, normal
+    // over DRC audio, then AAC/m4a (what downloads save as and what every Android decoder plays), then bitrate.
+    private fun bestAudioJson(id: String, data: JSONObject): JSONObject? {
         if (data.optJSONObject("playabilityStatus")?.optString("status") != "OK") return null
         val returned = data.optJSONObject("videoDetails")?.optString("videoId").orEmpty()
         if (returned.isNotEmpty() && returned != id) return null
         val formats = data.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
-        val best = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+        return (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
             .filter { it.optString("mimeType").startsWith("audio/") && it.optString("url").isNotEmpty() }
             .maxWithOrNull(compareBy<JSONObject>(
                 { f -> f.optJSONObject("audioTrack")?.let { it.optBoolean("audioIsDefault") || "original" in it.optString("displayName").lowercase() } ?: true },
                 { !it.optBoolean("isDrc") },
                 { it.optString("mimeType").startsWith("audio/mp4") },
-                { it.optLong("bitrate") })) ?: return null
-        val url = best.getString("url")
-        // Without the playback nonce googlevideo throttles or cuts the stream off.
-        return if (cpn.isEmpty() || "cpn=" in url) url else url + (if ('?' in url) "&" else "?") + "cpn=$cpn"
+                { it.optLong("bitrate") }))
     }
 
-    fun streamUrl(pageUrl: String): String? {
+    private fun withCpn(url: String, cpn: String): String =
+        // Without the playback nonce googlevideo throttles or cuts the stream off.
+        if (cpn.isEmpty() || "cpn=" in url) url else url + (if ('?' in url) "&" else "?") + "cpn=$cpn"
+
+    fun pickAudioUrl(id: String, cpn: String, data: JSONObject): String? =
+        bestAudioJson(id, data)?.let { withCpn(it.getString("url"), cpn) }
+
+    // Typed version of the same pick: the format's real MIME decides the
+    // extension (audio/mp4 saved as .m4a, audio/webm as .webm), never a guess.
+    fun pickAudioFormat(id: String, cpn: String, data: JSONObject): ResolvedMedia? {
+        val best = bestAudioJson(id, data) ?: return null
+        val url = withCpn(best.getString("url"), cpn)
+        val mime = best.optString("mimeType").substringBefore(';').ifBlank { "audio/mp4" }
+        val ext = DownloadFormats.extForMime(mime) ?: DownloadFormats.deriveExt(url, mime)
+        val bitrate = best.optLong("bitrate")
+        // contentLength arrives as a JSON number or a numeric string.
+        val size = best.optLong("contentLength", 0L).let { if (it > 0) it else best.optString("contentLength").toLongOrNull() ?: 0L }
+        return ResolvedMedia(url, ext, mime, DownloadKind.AUDIO, DownloadFormats.DEFAULT_PRESET,
+            bitrateKbps = if (bitrate > 0) (bitrate / 1000).toInt() else null,
+            fileSizeBytes = size.takeIf { it > 0 })
+    }
+
+    fun bestAudioFormat(pageUrl: String): ResolvedMedia? {
         val id = YoutubeText.videoId(pageUrl).ifEmpty { return null }
+        val key = DownloadFormats.cacheKey(id, DownloadFormats.DEFAULT_PRESET)
         val now = System.currentTimeMillis()
-        cache[id]?.let { (url, at) ->
-            val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-            if (now - at < 3 * 3_600_000L && (expire == 0L || now / 1000 + 600 < expire)) return url
+        cache[key]?.let { (fmt, at) ->
+            val expire = Regex("[?&]expire=(\\d+)").find(fmt.url)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            if (now - at < 3 * 3_600_000L && (expire == 0L || now / 1000 + 600 < expire)) return fmt
         }
         for (client in listOf("VISIONOS", "IOS", "ANDROID_VR")) {
-            val url = try { request(client, id).let { (data, cpn) -> pickAudioUrl(id, cpn, data) } } catch (_: Exception) { null }
-            if (url != null) { cache[id] = url to now; return url }
+            val fmt = try { request(client, id).let { (data, cpn) -> pickAudioFormat(id, cpn, data) } } catch (_: Exception) { null }
+            if (fmt != null) { cache[key] = fmt to now; return fmt }
         }
         return null
     }
+
+    fun streamUrl(pageUrl: String): String? = bestAudioFormat(pageUrl)?.url
+}
 }

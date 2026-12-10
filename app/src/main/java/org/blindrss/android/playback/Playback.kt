@@ -23,6 +23,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import org.blindrss.android.cast.RemotePlayer
 import org.blindrss.android.data.ArticleEntity
 import org.blindrss.android.data.DownloadEntity
 import org.blindrss.android.data.PlaybackStateEntity
@@ -98,6 +99,14 @@ class PlayerController private constructor(private val ctx: Context, private val
     private val _queue = MutableStateFlow<List<QueueEntry>>(emptyList()); val queue: StateFlow<List<QueueEntry>> = _queue
     private val _index = MutableStateFlow(-1); val index: StateFlow<Int> = _index
     private val _error = MutableStateFlow(""); val error: StateFlow<String> = _error
+    // While a cast receiver owns playback, the transport controls below route
+    // to it (see cast/CastState.kt RemotePlayer) and the local player stays
+    // paused at the handoff position. Null again once the handoff ends.
+    private val _casting = MutableStateFlow(false); val casting: StateFlow<Boolean> = _casting
+    var remotePlayer: RemotePlayer? = null
+        private set
+    fun attachRemote(r: RemotePlayer) { remotePlayer = r; _casting.value = true }
+    fun detachRemote() { remotePlayer = null; _casting.value = false }
     private var sleepJob: Job? = null
     private val _chapters = MutableStateFlow<List<org.blindrss.android.data.ChapterEntity>>(emptyList()); val chaptersFlow: StateFlow<List<org.blindrss.android.data.ChapterEntity>> = _chapters
     private val _chaptersLoading = MutableStateFlow(false); val chaptersLoading: StateFlow<Boolean> = _chaptersLoading
@@ -181,12 +190,15 @@ class PlayerController private constructor(private val ctx: Context, private val
         val local = repo.misc.download(a.id)?.filePath?.let { File(it) }?.takeIf { it.exists() }
         val feed = repo.feeds.byId(a.feedId)?.title
         val uri = when { local != null -> Uri.fromFile(local); a.mediaUrl != null -> Uri.parse(a.mediaUrl); else -> Ytdl.uriFor(a.url) }
-        return MediaItem.Builder().setMediaId(a.id).setUri(uri)
+        // Name a local file's real type so other players and share/export agree.
+        val localMime = local?.let { DownloadFormats.mimeForExt(it.extension) }
+        return MediaItem.Builder().setMediaId(a.id).setUri(uri).apply { localMime?.let { setMimeType(it) } }
             .setMediaMetadata(MediaMetadata.Builder().setTitle(a.title).setArtist(feed).setAlbumTitle(feed).build()).build()
     }
     private fun leaveSpoken() { if (spoken) { spoken = false; onEnded = null; exo.clearMediaItems() } }
     // Play now: replaces the current episode and keeps the rest of Up next.
     suspend fun play(a: ArticleEntity) {
+        remotePlayer?.let { runCatching { it.stopReceiver() }; detachRemote() }
         connect(); saveState(); leaveSpoken(); _error.value = ""
         val existing = (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == a.id }
         if (existing != null) exo.seekTo(existing, C.TIME_UNSET)
@@ -200,7 +212,7 @@ class PlayerController private constructor(private val ctx: Context, private val
         exo.addMediaItem(itemFor(a)); if (exo.mediaItemCount == 1) exo.prepare() }
     private fun removeById(id: String) { (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == id && it != exo.currentMediaItemIndex }?.let { exo.removeMediaItem(it) } }
     fun removeAt(i: Int) { if (i in 0 until exo.mediaItemCount) exo.removeMediaItem(i) }
-    fun playAt(i: Int) { if (i in 0 until exo.mediaItemCount) { connect(); exo.seekTo(i, C.TIME_UNSET); exo.prepare(); exo.play() } }
+    fun playAt(i: Int) { if (i in 0 until exo.mediaItemCount) { remotePlayer?.let { runCatching { it.stopReceiver() }; detachRemote() }; connect(); exo.seekTo(i, C.TIME_UNSET); exo.prepare(); exo.play() } }
     fun moveUp(i: Int) { if (i in 1 until exo.mediaItemCount) exo.moveMediaItem(i, i - 1) }
     fun clearQueue() { scope.launch { saveState() }; exo.stop(); exo.clearMediaItems() }
     private suspend fun restoreQueue() {
@@ -241,9 +253,11 @@ class PlayerController private constructor(private val ctx: Context, private val
             sponsorSegments = Regex("\"segment\"\\s*:\\s*\\[\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*\\]").findAll(json).map { (it.groupValues[1].toDouble() * 1000).toLong() to (it.groupValues[2].toDouble() * 1000).toLong() }.toList()
         } catch (_: Exception) {}
     }
-    fun toggle() { connect(); if (exo.isPlaying) exo.pause() else { if (exo.playbackState == Player.STATE_IDLE) exo.prepare(); exo.play() } }
-    fun back() = exo.seekTo((exo.currentPosition - _seekMs.value).coerceAtLeast(0))
-    fun forward() { val d = exo.duration.coerceAtLeast(0); val t = exo.currentPosition + _seekMs.value; exo.seekTo(if (d > 0) minOf(t, d) else t) }
+    fun toggle() { connect(); val r = remotePlayer
+        if (r != null) { if (r.isPlaying()) r.pause() else r.play(); return }
+        if (exo.isPlaying) exo.pause() else { if (exo.playbackState == Player.STATE_IDLE) exo.prepare(); exo.play() } }
+    fun back() = seekTo((position() - _seekMs.value).coerceAtLeast(0))
+    fun forward() { val d = duration(); val t = position() + _seekMs.value; seekTo(if (d > 0) minOf(t, d) else t) }
     /** Apply the user-configured seek step and save it. */
     fun applySeekInterval(ms: Long) {
         val v = ms.coerceIn(1_000L, 600_000L)
@@ -251,67 +265,166 @@ class PlayerController private constructor(private val ctx: Context, private val
         scope.launch { repo.settings.setSeekIntervalMs(v) }
     }
     /** Fixed 60-second steps, independent of the configured step. */
-    fun back60() = exo.seekTo((exo.currentPosition - SEEK_BIG_MS).coerceAtLeast(0))
-    fun forward60() { val d = exo.duration.coerceAtLeast(0); val t = exo.currentPosition + SEEK_BIG_MS; exo.seekTo(if (d > 0) minOf(t, d) else t) }
+    fun back60() = seekTo((position() - SEEK_BIG_MS).coerceAtLeast(0))
+    fun forward60() { val d = duration(); val t = position() + SEEK_BIG_MS; seekTo(if (d > 0) minOf(t, d) else t) }
     /** Jump to an absolute position (the Jump to Time dialog). */
-    fun jumpTo(ms: Long) = exo.seekTo(ms.coerceAtLeast(0))
+    fun jumpTo(ms: Long) = seekTo(ms.coerceAtLeast(0))
     fun nextEpisode() { if (exo.hasNextMediaItem()) exo.seekToNextMediaItem() }
     fun previousEpisode() = exo.seekToPreviousMediaItem()
-    fun seekTo(ms: Long) = exo.seekTo(ms)
+    fun seekTo(ms: Long) { val r = remotePlayer; if (r != null) r.seekTo(ms.coerceAtLeast(0)) else exo.seekTo(ms) }
+    // Speed stays a local setting while casting: neither receiver path here
+    // applies a rate, and the player screen says so while casting.
     fun setSpeed(s: Float) { _speed.value = s; exo.setPlaybackSpeed(s) }
-    fun position() = exo.currentPosition
-    fun duration() = exo.duration.coerceAtLeast(0)
+    fun position() = remotePlayer?.positionMs() ?: exo.currentPosition
+    fun duration() = remotePlayer?.durationMs()?.coerceAtLeast(0) ?: exo.duration.coerceAtLeast(0)
     // minutes > 0: pause after that long. -1: pause when this episode ends. 0: off.
     fun setSleepTimer(minutes: Int) {
         sleepJob?.cancel(); _sleepAt.value = 0; _stopAtEnd.value = minutes == -1
         if (minutes <= 0) return
         _sleepAt.value = System.currentTimeMillis() + minutes * 60000L
-        sleepJob = scope.launch { delay(minutes * 60000L); exo.pause(); _sleepAt.value = 0 }
+        sleepJob = scope.launch { delay(minutes * 60000L); remotePlayer?.pause() ?: exo.pause(); _sleepAt.value = 0 }
     }
     fun chapterList() = _chapters.value
     fun currentId(): String? = currentEpisode
-    fun seekChapter(i: Int) { _chapters.value.getOrNull(i)?.let { exo.seekTo(ChapterLogic.clampSeek(it.startMs, exo.duration.coerceAtLeast(0))) } }
+    // Chapter seeks go through seekTo() so they drive the cast receiver while
+    // attached (cast #12), clamped with the remote-aware duration() rather
+    // than the local exo duration; next/prev indexes come from ChapterLogic.
+    fun seekChapter(i: Int) { _chapters.value.getOrNull(i)?.let { seekTo(ChapterLogic.clampSeek(it.startMs, duration())) } }
     fun nextChapter() { val list = _chapters.value; ChapterLogic.nextIndex(list.map { it.startMs }, position()).takeIf { it >= 0 }?.let { seekChapter(it) } }
     fun prevChapter() { val list = _chapters.value; if (list.isNotEmpty()) seekChapter(ChapterLogic.prevIndex(list.map { it.startMs }, position())) }
     suspend fun saveState() {
-        val id = currentEpisode ?: return; val dur = exo.duration
-        if (dur > 0 && exo.currentPosition > dur - 30_000) return // near the end: the end handler marks it played
-        repo.misc.upsertPlayback(PlaybackStateEntity(id, exo.currentPosition, dur.coerceAtLeast(0), false))
+        val id = currentEpisode ?: return; val dur = duration(); val pos = position()
+        if (dur > 0 && pos > dur - 30_000) return // near the end: the end handler marks it played
+        repo.misc.upsertPlayback(PlaybackStateEntity(id, pos, dur.coerceAtLeast(0), false))
     }
 }
 
-// Episode downloads use Android's DownloadManager: they continue with the app closed, show progress in a
-// notification, and survive network drops. DownloadDoneReceiver records each finished file. Articles without a
-// direct audio link (YouTube and other sites) get their audio stream address from yt-dlp first.
+// Episode downloads: one file per article, named for its real extension.
+// Single-stream downloads (feed enclosures and audio as served by a page)
+// go through Android's DownloadManager, which continues with the app
+// closed and shows progress. Presets yt-dlp must merge or re-encode (video,
+// MP3) run in YtdlDownloadWorker instead. DownloadDoneReceiver records each
+// finished file and replaces any previous kind's file; failures read
+// COLUMN_REASON and are surfaced in-app, not only in the system notification.
 object Downloads {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("downloads", Context.MODE_PRIVATE)
-    suspend fun enqueue(ctx: Context, a: ArticleEntity) {
-        val url = a.mediaUrl ?: if (Ytdl.supported() || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url)) withContext(Dispatchers.IO) { Ytdl.streamUrlBlocking(ctx, a.url) } else throw IOException("No episode audio to download")
-        val ext = if (a.mediaUrl == null) "m4a" else Uri.parse(url).lastPathSegment?.substringAfterLast('.', "")?.takeIf { it.length in 2..4 } ?: "mp3"
-        val req = DownloadManager.Request(Uri.parse(url)).setTitle(a.title).setDescription("BlindRSS episode")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(ctx, "episodes", "${a.id.take(16)}.$ext")
-        val id = ctx.getSystemService(DownloadManager::class.java).enqueue(req)
-        prefs(ctx).edit().putString(id.toString(), a.id).apply()
+
+    // Recent failure announcements, newest last. The view model announces new
+    // entries; the player screen also lists them under Downloads.
+    private val _failures = MutableStateFlow<List<String>>(emptyList())
+    val failures: StateFlow<List<String>> = _failures
+    fun recordFailure(message: String) { _failures.value = (_failures.value + message).takeLast(20) }
+
+    suspend fun enqueue(ctx: Context, a: ArticleEntity) = enqueue(ctx, a, DownloadFormats.DEFAULT_PRESET)
+
+    suspend fun enqueue(ctx: Context, a: ArticleEntity, presetId: String) {
+        val preset = DownloadFormats.preset(presetId)
+        if (a.mediaUrl != null) {
+            val ext = DownloadFormats.deriveExt(a.mediaUrl, a.mediaType)
+            val mime = DownloadFormats.mimeFor(a.mediaUrl, a.mediaType)
+            val kind = DownloadFormats.kindOf(ext, mime)
+            if (preset.kind == DownloadKind.VIDEO && kind == DownloadKind.AUDIO)
+                throw IOException("This episode is audio only (${ext.uppercase()}). No video download is available for it.")
+            if (preset.kind == DownloadKind.AUDIO && kind == DownloadKind.VIDEO)
+                throw IOException("This episode media is video (${ext.uppercase()}). Download it as video.")
+            if (preset.mp3Kbps != null)
+                throw IOException("This enclosure downloads as served (${ext.uppercase()}). MP3 conversion is only available for web pages.")
+            enqueueDm(ctx, a, a.mediaUrl, ext, mime, emptyMap())
+            return
+        }
+        val isYouTube = org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url)
+        if (!Ytdl.supported() && !isYouTube)
+            throw IOException("No episode audio to download. This page needs yt-dlp, which needs an ARM64 device with Android 11 or newer.")
+        if (preset.needsProcessing) {
+            if (!Ytdl.supported())
+                throw IOException("${preset.label} needs yt-dlp, which needs an ARM64 device with Android 11 or newer. Audio as served is available on this device.")
+            YtdlDownloadWorker.enqueue(ctx, a.id, a.url, a.title, preset.id)
+            return
+        }
+        val fmt = withContext(Dispatchers.IO) { Ytdl.audioFormatBlocking(ctx, a.url) }
+        enqueueDm(ctx, a, fmt.url, fmt.ext, fmt.mime, fmt.headers)
     }
+
+    private fun enqueueDm(ctx: Context, a: ArticleEntity, url: String, ext: String, mime: String, headers: Map<String, String>) {
+        val fileName = "${a.id.take(16)}.$ext"
+        // Replace a previous download of this same kind now; a previous file
+        // of another kind is removed by the receiver only on success.
+        ctx.getExternalFilesDir("episodes")?.let { File(it, fileName).delete() }
+        val req = DownloadManager.Request(Uri.parse(url)).setTitle(a.title).setDescription("BlindRSS episode")
+            .setMimeType(mime)
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalFilesDir(ctx, "episodes", fileName)
+        for ((k, v) in headers) req.addRequestHeader(k, v)
+        val id = ctx.getSystemService(DownloadManager::class.java).enqueue(req)
+        prefs(ctx).edit().putString(id.toString(), "${a.id}\t${a.title}\t$ext").apply()
+    }
+
     suspend fun delete(repo: Repository, articleId: String) = withContext(Dispatchers.IO) {
         repo.misc.download(articleId)?.let { File(it.filePath).delete() }; repo.misc.deleteDownload(articleId)
     }
-    fun finished(ctx: Context, downloadId: Long): Pair<String, String>? {
-        val articleId = prefs(ctx).getString(downloadId.toString(), null) ?: return null
+
+    sealed interface Outcome {
+        data class Success(val articleId: String, val path: String) : Outcome
+        data class Failed(val articleId: String, val title: String, val reason: String) : Outcome
+    }
+
+    fun reasonText(code: Int): String = when (code) {
+        DownloadManager.ERROR_UNKNOWN -> "an unknown error"
+        DownloadManager.ERROR_FILE_ERROR -> "a file error (storage problem)"
+        DownloadManager.ERROR_NO_CONNECTION -> "no connection"
+        DownloadManager.ERROR_HTTP_DATA_ERROR -> "a network data error"
+        DownloadManager.ERROR_TOO_MANY_DOWNLOADS -> "too many downloads at once"
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "not enough storage space"
+        DownloadManager.ERROR_DEVICE_NOT_FOUND -> "the storage device was not found"
+        DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "the file already exists"
+        DownloadManager.ERROR_CANNOT_RESUME -> "the download could not resume"
+        DownloadManager.ERROR_CANCELED -> "the download was canceled"
+        DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "the server refused the download"
+        DownloadManager.ERROR_UNHANDLED_REDIRECT -> "the server redirect could not be followed"
+        else -> "error $code"
+    }
+
+    fun finished(ctx: Context, downloadId: Long): Outcome? {
+        val stored = prefs(ctx).getString(downloadId.toString(), null) ?: return null
         prefs(ctx).edit().remove(downloadId.toString()).apply()
+        val parts = stored.split("\t")
+        val articleId = parts[0]
+        val title = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: articleId
         ctx.getSystemService(DownloadManager::class.java).query(DownloadManager.Query().setFilterById(downloadId)).use { c ->
-            if (!c.moveToFirst() || c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) != DownloadManager.STATUS_SUCCESSFUL) return null
-            val path = Uri.parse(c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))).path ?: return null
-            return articleId to path
+            if (!c.moveToFirst()) return Outcome.Failed(articleId, title, "the download record was lost")
+            val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+            if (status != DownloadManager.STATUS_SUCCESSFUL) {
+                val reasonCol = c.getColumnIndex(DownloadManager.COLUMN_REASON)
+                val reason = if (reasonCol >= 0) reasonText(c.getInt(reasonCol)) else "the download failed"
+                return Outcome.Failed(articleId, title, reason)
+            }
+            val path = Uri.parse(c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))).path
+                ?: return Outcome.Failed(articleId, title, "the downloaded file was not found")
+            return Outcome.Success(articleId, path)
         }
     }
 }
 class DownloadDoneReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-        val (articleId, path) = Downloads.finished(ctx, id) ?: return
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch { try { Repository(ctx.applicationContext).misc.insertDownload(DownloadEntity(articleId, path)) } catch (_: Exception) {} finally { pending.finish() } }
+        val outcome = Downloads.finished(ctx, id) ?: return
+        when (outcome) {
+            is Downloads.Outcome.Failed ->
+                Downloads.recordFailure("Download failed: ${outcome.title}. ${outcome.reason.replaceFirstChar { it.uppercase() }}.")
+            is Downloads.Outcome.Success -> {
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch { try {
+                    val repo = Repository(ctx.applicationContext)
+                    // Replace-and-delete-old: the new file is in place, so the
+                    // previous kind's file (if any) can go.
+                    repo.misc.download(outcome.articleId)?.let { old ->
+                        if (old.filePath != outcome.path) File(old.filePath).delete()
+                    }
+                    repo.misc.insertDownload(DownloadEntity(outcome.articleId, outcome.path))
+                } catch (e: Exception) {
+                    Downloads.recordFailure("Download finished but could not be recorded: ${e.message}")
+                } finally { pending.finish() } }
+            }
+        }
     }
 }
