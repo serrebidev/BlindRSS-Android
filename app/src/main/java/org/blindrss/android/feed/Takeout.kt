@@ -96,15 +96,61 @@ object Takeout {
 // iOS ported it in 0.1.0): old snapshots of a feed recover episodes the live
 // feed no longer lists. CDX index is keyless.
 object WaybackArchive {
+    data class Snapshot(val timestamp: String, val url: String)
     fun cdxUrl(feedUrl: String) = "https://web.archive.org/cdx/search/cdx?url=${java.net.URLEncoder.encode(feedUrl, "UTF-8")}&output=json&fl=timestamp,original&filter=statuscode:200&collapse=digest"
-    // CDX JSON rows (first row is the header) -> snapshot file URLs, oldest first.
-    fun snapshotUrls(cdxJson: String, limit: Int = 24): List<String> {
-        val out = mutableListOf<String>()
+    // CDX JSON rows (first row is the header) -> snapshots, oldest first.
+    // Every distinct snapshot is returned; bounding a scan is the caller's
+    // cursor decision, so a later scan can reach snapshots past the first page.
+    fun snapshots(cdxJson: String): List<Snapshot> {
+        val out = mutableListOf<Snapshot>()
         try { val arr = org.json.JSONArray(cdxJson)
             for (i in 1 until arr.length()) { val row = arr.optJSONArray(i) ?: continue
                 val ts = row.optString(0); val orig = row.optString(1)
-                if (ts.isNotBlank() && orig.isNotBlank()) out += "https://web.archive.org/web/${ts}id_/$orig" }
+                if (ts.isNotBlank() && orig.isNotBlank()) out += Snapshot(ts, "https://web.archive.org/web/${ts}id_/$orig") }
         } catch (_: Exception) { }
-        return out.take(limit)
+        return out.sortedBy { it.timestamp }
+    }
+    fun snapshotUrls(cdxJson: String, limit: Int = 24): List<String> = snapshots(cdxJson).take(limit).map { it.url }
+}
+
+// Pure decisions behind automatic podcast archive recovery (issue #6), kept
+// out of the repository so cursor, dedupe and privacy rules are unit-tested.
+object ArchiveRecovery {
+    data class Existing(val id: String, val link: String, val media: String?)
+    private val SENSITIVE = setOf("key", "api_key", "apikey", "auth", "authorization", "password", "passwd", "secret", "session", "sig", "signature", "token", "access_token", "refresh_token", "private", "credential", "credentials")
+    // An automatic scan sends the full feed address to web.archive.org, so a
+    // credentialed or tokenized address is never sent on a schedule. The
+    // manual History button remains the listener's deliberate choice.
+    fun safeForAutomatic(url: String): Boolean {
+        val uri = try { java.net.URI(url) } catch (_: Exception) { return false }
+        if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrBlank() || uri.userInfo != null || uri.fragment != null) return false
+        val names = (uri.rawQuery ?: "").split("&").filter { it.isNotBlank() }.map { it.substringBefore("=").lowercase() }
+        if (names.any { it in SENSITIVE || it.contains("token") || it.contains("secret") || it.contains("password") || it.contains("signature") }) return false
+        val path = (uri.path ?: "").lowercase()
+        return listOf("/token/", "/private/", "/secret/", "/auth/").none { it in path }
+    }
+    // Unfinished catalogs continue on a later refresh the same day; a finished
+    // one is rescanned monthly, matching the desktop rescan interval.
+    fun due(lastScanAt: Long, complete: Boolean, now: Long): Boolean =
+        lastScanAt <= 0L || now - lastScanAt >= if (complete) 30L * 86_400_000L else 6L * 3_600_000L
+    fun batch(snapshots: List<WaybackArchive.Snapshot>, cursor: String, limit: Int): List<WaybackArchive.Snapshot> =
+        snapshots.sortedBy { it.timestamp }.filter { cursor.isEmpty() || it.timestamp > cursor }.take(limit)
+    // Playable episodes only, enclosure identity first. A link only proves
+    // "already have it" when it is unique on both sides: podcast feeds often
+    // link every episode to the show home page, and link-only dedupe there
+    // would drop the whole back catalog (the rekeyPlan uniqueness rule).
+    fun newEpisodes(incoming: List<ParsedArticle>, existing: List<Existing>, idOf: (ParsedArticle) -> String): List<ParsedArticle> {
+        val playable = incoming.filter { !it.mediaUrl.isNullOrBlank() }
+        val haveIds = existing.map { it.id }.toHashSet()
+        val haveMedia = existing.mapNotNull { it.media?.takeIf { m -> m.isNotBlank() } }.toHashSet()
+        val haveLinkCounts = existing.map { it.link }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+        val incomingLinkCounts = playable.map { it.url }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+        val seenMedia = mutableSetOf<String>(); val seenIds = mutableSetOf<String>()
+        return playable.filter { p ->
+            val id = idOf(p); val media = p.mediaUrl!!
+            id !in haveIds && media !in haveMedia &&
+                !(haveLinkCounts[p.url] == 1 && incomingLinkCounts[p.url] == 1) &&
+                seenMedia.add(media) && seenIds.add(id)
+        }
     }
 }

@@ -154,6 +154,7 @@ class Repository(val ctx: Context) {
         val p0 = buildProvider()
         if (manual) try { p0?.refreshServer() } catch (_: Exception) {}
         val err = p0?.let { p -> try { val (_, n, quiet) = syncWith(p); total += n; notify += n - quiet; null } catch (e: Exception) { e.message ?: e.javaClass.simpleName } }
+        automaticArchiveRecovery()
         trimFeeds()
         saveOfflineText()
         val failed = counts.count { it == null }
@@ -163,19 +164,27 @@ class Repository(val ctx: Context) {
     // Retention by age (Settings > Sync) drops non-favorites older than the cutoff.
     private suspend fun trimFeeds() { val keep = settings.maxPerFeed.first(); if (keep > 0) for (f in feeds.all()) articles.trimFeed(f.id, keep)
         val days = settings.retentionDays.first(); if (days > 0) articles.deleteOlderThan(System.currentTimeMillis() - days * 86_400_000L) }
-    private suspend fun saveArticles(feed: FeedEntity, all: List<ParsedArticle>): Int {
+    private suspend fun saveArticles(feed: FeedEntity, all: List<ParsedArticle>, recovered: Boolean = false): Int {
         // With a per-feed limit, a long feed only contributes its newest items, so trimmed ones never return as new.
-        val keep = settings.maxPerFeed.first(); var parsed = if (keep > 0) all.sortedByDescending { it.date }.take(keep) else all
+        // Recovered archive episodes skip the limit and the retention cutoff:
+        // the back catalog is the point, and the trim queries exempt __archive.
+        val keep = settings.maxPerFeed.first(); var parsed = if (keep > 0 && !recovered) all.sortedByDescending { it.date }.take(keep) else all
         // Retention insert cutoff: articles already older than the window are
         // not inserted, so a refresh cannot resurrect what retention removed.
-        val days = settings.retentionDays.first(); if (days > 0) { val cutoff = System.currentTimeMillis() - days * 86_400_000L; parsed = parsed.filter { it.date <= 0 || it.date >= cutoff } }
+        val days = settings.retentionDays.first(); if (days > 0 && !recovered) { val cutoff = System.currentTimeMillis() - days * 86_400_000L; parsed = parsed.filter { it.date <= 0 || it.date >= cutoff } }
         val rules = misc.enabledRules()
         // Skip articles the user deleted, and ones a provider already synced into this feed (same link, provider id).
-        val deleted = misc.deletedIds().toHashSet(); val synced = articles.syncedUrls(feed.id).filter { it.isNotEmpty() }.toHashSet()
+        // Recovered episodes were already deduplicated enclosure-first, so the
+        // link-only synced filter (which drops shared-link podcasts) is skipped.
+        val deleted = misc.deletedIds().toHashSet(); val synced = if (recovered) emptySet() else articles.syncedUrls(feed.id).filter { it.isNotEmpty() }.toHashSet()
         val entities = parsed.filter { p -> FeedParser.stableId(feed.url, p.guid) !in deleted && p.url !in synced }.mapNotNull { p ->
-            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules) }
+            applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules)?.let { a ->
+                // Quiet insertion: years of history must not alert as brand-new
+                // episodes. Filter rules still ran first, delete rules included.
+                if (!recovered) a else a.copy(labels = (a.labels.split(",") + listOf("__archive", "__no_notify")).filter { it.isNotBlank() }.distinct().joinToString(",")) } }
         val rows = articles.insertAll(entities)
-        return entities.zip(rows).count { (a, row) -> row != -1L && "__no_notify" !in a.labels.split(",") }
+        return if (recovered) rows.count { it != -1L }
+            else entities.zip(rows).count { (a, row) -> row != -1L && "__no_notify" !in a.labels.split(",") }
     }
     // Filter rules run on every arriving article, from feeds and providers alike; null means "delete".
     // A rule's action may be an ordered comma-separated pipeline (desktop
@@ -218,19 +227,58 @@ class Repository(val ctx: Context) {
     suspend fun importTakeout(zipBytes: ByteArray): Int { var n = 0
         for (e in Takeout.feedEntries(zipBytes)) { try { if (feeds.byUrl(FeedDiscovery.normalizeInput(e.feedUrl)) == null && feeds.byUrl(e.feedUrl) == null) { addFeed(e.feedUrl, "YouTube", syncAfter = false); n++ } } catch (_: Exception) {} }
         return n }
-    // Podcast archive: recover episodes from Wayback snapshots of this feed.
-    // Snapshots parse like the live feed; already-known articles are ignored
-    // by insert, deleted ones stay deleted (saveArticles filters them).
-    suspend fun recoverArchive(feed: FeedEntity): Int = withContext(Dispatchers.IO) {
-        val cdx = fetchText(WaybackArchive.cdxUrl(feed.url))
-        var added = 0
-        for (snap in WaybackArchive.snapshotUrls(cdx)) {
-            val parsed = try { FeedParser.parse(fetchText(snap), feed.url) } catch (_: Exception) { null } ?: continue
-            val before = articles.countByFeed(feed.id)
-            saveArticles(feed, parsed.articles)
-            added += (articles.countByFeed(feed.id) - before).coerceAtLeast(0)
+    // Podcast archive: recover episodes from Wayback snapshots of this feed,
+    // into the ordinary feed. Bounded by a persisted snapshot cursor, so each
+    // scan continues where the last stopped instead of refetching the same
+    // oldest snapshots; a failed snapshot stops the batch without advancing
+    // past it, and the status (shown on the feed screen) says so.
+    suspend fun recoverArchive(feed: FeedEntity, automatic: Boolean = false): Int = withContext(Dispatchers.IO) {
+        var state = settings.archiveState(feed.id, feed.url); val now = System.currentTimeMillis()
+        if (automatic && !ArchiveRecovery.safeForAutomatic(feed.url)) {
+            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, complete = true, status = "Automatic archive recovery is skipped for this feed because its address looks private or tokenized. Recover podcast archive still works when you choose it."))
+            return@withContext 0 }
+        if (!automatic && state.complete) state = state.copy(cursor = "", complete = false) // a deliberate retry rescans
+        val cdx = try { fetchText(WaybackArchive.cdxUrl(feed.url)) } catch (e: Exception) {
+            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, status = "Archive recovery could not reach the Wayback Machine: ${e.message ?: e.javaClass.simpleName}. It will retry on a later refresh."))
+            if (automatic) return@withContext 0 else throw e }
+        if (!cdx.trimStart().startsWith("[")) { // an error page is not "no snapshots"
+            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, status = "Archive recovery got an unreadable snapshot index from the Wayback Machine. It will retry on a later refresh."))
+            if (automatic) return@withContext 0 else throw java.io.IOException("Unreadable Wayback snapshot index") }
+        val snapshots = WaybackArchive.snapshots(cdx)
+        if (snapshots.isEmpty()) {
+            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, complete = true, status = "Archive recovery found no Wayback snapshots of this feed."))
+            return@withContext 0 }
+        var added = 0; var cursor = state.cursor; var checked = 0; var failure: String? = null
+        for (snap in ArchiveRecovery.batch(snapshots, state.cursor, if (automatic) 6 else 24)) {
+            try {
+                val parsed = FeedParser.parse(fetchText(snap.url), feed.url)
+                val existing = articles.listByFeed(feed.id).map { ArchiveRecovery.Existing(it.id, it.url, it.mediaUrl) }
+                added += saveArticles(feed, ArchiveRecovery.newEpisodes(parsed.articles, existing) { FeedParser.stableId(feed.url, it.guid) }, recovered = true)
+                cursor = snap.timestamp; checked++
+            } catch (e: Exception) { failure = e.message ?: e.javaClass.simpleName; break }
         }
+        val complete = failure == null && snapshots.none { it.timestamp > cursor }
+        val total = state.recovered + added
+        val status = when {
+            failure != null -> "Archive recovery paused after $checked snapshots: $failure. Recovered $total episodes so far; it will retry on a later refresh."
+            complete -> "Archive recovery complete. Recovered $total episodes from ${snapshots.size} Wayback snapshots."
+            else -> "Archive recovery in progress. Recovered $total episodes so far; more snapshots remain and later refreshes continue automatically." }
+        settings.saveArchiveState(feed.id, feed.url, SettingsStore.ArchiveState(now, cursor, total, complete, status))
         added }
+    // One due podcast per refresh, oldest scan first, so archive.org sees a
+    // polite bounded walk and a refresh never turns into a history crawl.
+    // Playable subscriptions only, hosted feeds included: recovered rows are
+    // local (no remote id), provider sync neither deletes nor re-alerts them.
+    private suspend fun automaticArchiveRecovery() {
+        try {
+            val media = articles.mediaFeedIds().toHashSet(); val now = System.currentTimeMillis()
+            val due = feeds.all().filter { it.id in media }
+                .map { it to settings.archiveState(it.id, it.url) }
+                .filter { ArchiveRecovery.due(it.second.lastScanAt, it.second.complete, now) }
+                .sortedBy { it.second.lastScanAt }
+            due.firstOrNull()?.let { recoverArchive(it.first, automatic = true) }
+        } catch (_: Exception) { } // recovery must never fail a refresh
+    }
     // YouTube account: access tokens are refreshed from the stored refresh
     // token and cached in memory for the session.
     @Volatile private var ytAccessCache: Pair<String, Long>? = null

@@ -78,6 +78,22 @@ class SettingsStore(private val ctx: Context) {
     suspend fun setUpdateLastCheck(v: Long) { ctx.ds.edit { it[longPreferencesKey("update_last_check")] = v } }
     val minifluxCursor: Flow<Long> = ctx.ds.data.map { it[longPreferencesKey("miniflux_cursor")] ?: 0L }
     suspend fun setMinifluxCursor(v: Long) { ctx.ds.edit { it[longPreferencesKey("miniflux_cursor")] = v } }
+    // Podcast archive recovery, per feed: when it last scanned, the Wayback
+    // snapshot cursor it reached, how many episodes it recovered, whether the
+    // catalog is finished, and a listener-readable status. Keyed by feed id
+    // and checked against a hash of the feed address, so a moved or reused
+    // feed never inherits another show's cursor. No Room schema change.
+    data class ArchiveState(val lastScanAt: Long = 0L, val cursor: String = "", val recovered: Int = 0, val complete: Boolean = false, val status: String = "")
+    private fun archiveHash(url: String) = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+    private fun parseArchive(raw: String?, url: String): ArchiveState {
+        val parts = (raw ?: "").split("|", limit = 6)
+        if (parts.size < 6 || parts[0] != archiveHash(url)) return ArchiveState()
+        return ArchiveState(parts[1].toLongOrNull() ?: 0L, parts[2], parts[3].toIntOrNull() ?: 0, parts[4] == "1", parts[5])
+    }
+    suspend fun archiveState(feedId: Long, url: String): ArchiveState = parseArchive(ctx.ds.data.first()[stringPreferencesKey("archive_$feedId")], url)
+    fun archiveStateFlow(feedId: Long, url: String): Flow<ArchiveState> = ctx.ds.data.map { parseArchive(it[stringPreferencesKey("archive_$feedId")], url) }
+    suspend fun saveArchiveState(feedId: Long, url: String, st: ArchiveState) { ctx.ds.edit {
+        it[stringPreferencesKey("archive_$feedId")] = listOf(archiveHash(url), st.lastScanAt.toString(), st.cursor, st.recovered.toString(), if (st.complete) "1" else "0", st.status.replace("|", "/")).joinToString("|") } }
     suspend fun setSpeed(v: Float) { ctx.ds.edit { it[PLAYBACK_SPEED] = v } }
     // User-configurable seek step in milliseconds (the Back/Forward buttons
     // and headset seek buttons); the fixed 60-second step is separate.

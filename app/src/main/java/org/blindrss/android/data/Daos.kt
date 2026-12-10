@@ -34,8 +34,11 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE feedId = :feedId ORDER BY date DESC") fun observeByFeed(feedId: Long): Flow<List<ArticleEntity>>
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' OR content LIKE '%' || :q || '%' OR description LIKE '%' || :q || '%' ORDER BY date DESC") fun search(q: String): Flow<List<ArticleEntity>>
     @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ORDER BY date DESC") fun searchTitles(q: String): Flow<List<ArticleEntity>>
-    // Age retention: drop non-favorites older than the cutoff.
-    @Query("DELETE FROM articles WHERE isFavorite = 0 AND date > 0 AND date < :cutoff") suspend fun deleteOlderThan(cutoff: Long)
+    // Age retention: drop non-favorites older than the cutoff. Recovered
+    // archive episodes (__archive) are exempt: recovery exists precisely to
+    // keep episodes older than the window, and trimming them straight back
+    // out would make every scan pointless.
+    @Query("DELETE FROM articles WHERE isFavorite = 0 AND instr(labels, '__archive') = 0 AND date > 0 AND date < :cutoff") suspend fun deleteOlderThan(cutoff: Long)
     @Query("UPDATE articles SET folder = :folder WHERE id = :id") suspend fun setFolder(id: String, folder: String?)
     @Query("UPDATE articles SET folder = :newName WHERE folder = :oldName") suspend fun renameFolder(oldName: String, newName: String?)
     @Query("SELECT * FROM articles WHERE id = :id") fun observeById(id: String): Flow<ArticleEntity?>
@@ -49,7 +52,9 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Delete suspend fun delete(a: ArticleEntity)
     @Query("DELETE FROM articles WHERE id = :id") suspend fun deleteById(id: String)
     @Query("DELETE FROM articles WHERE feedId = :feedId") suspend fun deleteByFeed(feedId: Long)
-    @Query("DELETE FROM articles WHERE feedId = :feedId AND isFavorite = 0 AND id NOT IN (SELECT id FROM articles WHERE feedId = :feedId ORDER BY date DESC LIMIT :keep)") suspend fun trimFeed(feedId: Long, keep: Int)
+    @Query("DELETE FROM articles WHERE feedId = :feedId AND isFavorite = 0 AND instr(labels, '__archive') = 0 AND id NOT IN (SELECT id FROM articles WHERE feedId = :feedId AND instr(labels, '__archive') = 0 ORDER BY date DESC LIMIT :keep)") suspend fun trimFeed(feedId: Long, keep: Int)
+    @Query("SELECT DISTINCT feedId FROM articles WHERE mediaUrl IS NOT NULL AND mediaUrl != ''") suspend fun mediaFeedIds(): List<Long>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE feedId = :feedId") suspend fun listByFeed(feedId: Long): List<ArticleEntity>
     @Query("SELECT * FROM articles WHERE feedId = :feedId AND url = :url AND remoteId IS NULL LIMIT 1") suspend fun localByUrl(feedId: Long, url: String): ArticleEntity?
     @Query("SELECT url FROM articles WHERE feedId = :feedId AND remoteId IS NOT NULL") suspend fun syncedUrls(feedId: Long): List<String>
     @Query("UPDATE articles SET isRead = :read, isFavorite = :fav, remoteId = :remoteId WHERE id = :id") suspend fun setRemoteState(id: String, read: Boolean, fav: Boolean, remoteId: String)

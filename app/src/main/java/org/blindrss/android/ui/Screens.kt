@@ -29,6 +29,7 @@ import org.blindrss.android.R
 import org.blindrss.android.data.*
 import org.blindrss.android.feed.FullText
 import org.blindrss.android.settings.ProviderType
+import org.blindrss.android.settings.SettingsStore
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -253,6 +254,20 @@ fun FeedArticlesScreen(nav: NavController, vm: AppViewModel, feedId: Long) {
         Column(Modifier.padding(pad)) { LiveAnnouncer(vm)
             // The feed's own published description, when it provides one.
             feed?.description?.takeIf { it.isNotBlank() }?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium) }
+            // Podcast archive status, retry and batch download, in reading
+            // order for TalkBack. Recovered episodes themselves are ordinary
+            // rows in the list below; this is only the status surface.
+            feed?.let { f ->
+                val archive by remember(f.id, f.url) { vm.repo.settings.archiveStateFlow(f.id, f.url) }.collectAsState(SettingsStore.ArchiveState())
+                if (archive.status.isNotBlank()) {
+                    Text(archive.status, Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() }, style = MaterialTheme.typography.bodyMedium)
+                    Row(Modifier.padding(horizontal = 16.dp)) {
+                        TextButton(onClick = { vm.recoverArchive(f) }) { Text("Retry archive recovery") }
+                        if (articles.any { "__archive" in it.labels.split(",") })
+                            TextButton(onClick = { vm.downloadArchive(f) }) { Text("Download recovered episodes") }
+                    }
+                }
+            }
             ArticleList(articles, feeds, nav, vm, "No articles in this feed yet. Use Refresh feed at the top to check for new articles.") }
     }
 }

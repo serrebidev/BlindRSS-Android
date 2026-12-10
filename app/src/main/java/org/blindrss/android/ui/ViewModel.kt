@@ -162,6 +162,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         announce("Downloading ${eps.size} episodes from $name. Progress is in the notification.")
         var failed = 0; for (a in eps) try { Downloads.enqueue(getApplication(), a) } catch (_: Exception) { failed++ }
         if (failed > 0) announce("$failed downloads from $name failed to start") } }
+    // Batch download for the recovered back catalog only, from the feed screen.
+    fun downloadArchive(f: FeedEntity) { viewModelScope.launch {
+        val eps = repo.articles.observeByFeed(f.id).first()
+            .filter { "__archive" in it.labels.split(",") && !it.mediaUrl.isNullOrBlank() && it.id !in downloadedIds.value }
+            .sortedByDescending { it.date }
+        if (eps.isEmpty()) return@launch announce("No recovered episodes left to download for ${f.title}")
+        announce("Downloading ${eps.size} recovered episodes from ${f.title}. Progress is in the notification.")
+        var failed = 0; for (a in eps) try { Downloads.enqueue(getApplication(), a) } catch (_: Exception) { failed++ }
+        if (failed > 0) announce("$failed recovered downloads from ${f.title} failed to start") } }
     fun loadFullText(a: ArticleEntity, cb: (String?) -> Unit) { viewModelScope.launch { try { val t = repo.fullText(a); announce("Full text loaded"); cb(t) } catch (e: Exception) { announce("Full text unavailable. Showing feed text. ${e.message}"); cb(null) } } }
     fun isYouTube(url: String): Boolean = Regex("youtube\\.com|youtu\\.be", RegexOption.IGNORE_CASE).containsMatchIn(url)
     // Single entry point for opening an article, honoring the open-mode settings.
