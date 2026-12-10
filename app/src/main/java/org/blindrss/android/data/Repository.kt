@@ -350,7 +350,35 @@ class Repository(val ctx: Context) {
     suspend fun youtubeHome(): Pair<List<VideoResult>, List<VideoResult>> { val t = youtubeAccessToken()
         return YouTubeAccount.browse(t, "FEwhat_to_watch") to YouTubeAccount.browse(t, "FEsubscriptions") }
     // Open Article by URL: fetch a page and extract its readable text.
+    // Expanded forum routes (Lemmy v3/v4, Discourse, Google Help): the
+    // fetch lambda carries the user-agent only — never the stored site
+    // cookies, which belong to other hosts — and Repository bounds every
+    // response body. "" means unrecognized or unavailable: caller falls back.
+    private suspend fun forumThreadHtml(t: ForumText.Target): String = when (t.kind) {
+        ForumText.Kind.LEMMY -> ForumThreads.lemmyHtmlExpanded(t.origin, t.entityId, fetch = { u -> fetchForum(u) })
+        ForumText.Kind.DISCOURSE -> ForumThreads.discourseHtmlExpanded(t.origin, t.entityId, fetch = { u -> fetchForum(u) })
+        ForumText.Kind.GOOGLE_SUPPORT -> ForumThreads.googleSupportHtmlExpanded(t.jsonUrl) { u -> fetchForum(u) }
+        else -> ""
+    }
+    private suspend fun fetchForum(url: String): String = withContext(Dispatchers.IO) {
+        val (ua, _) = identity()
+        http.newCall(Request.Builder().url(url).header("User-Agent", ua)
+            .header("Accept", "application/json, text/html;q=0.9").build()).execute().use { r ->
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url")
+            val stream = r.body?.byteStream() ?: return@use ""
+            val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+            while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+                if (total > 4_000_000) throw java.io.IOException("Response too large for $url"); out.write(buf, 0, n) }
+            decode(out.toByteArray(), r.body?.contentType()?.charset())
+        }
+    }
     suspend fun openUrlArticle(url: String): Pair<String, String> = withContext(Dispatchers.IO) {
+        // A forum link pasted/opened directly reads as its thread, same as a
+        // feed article; unrecognized candidates fall through to extraction.
+        ForumText.targetFor(url, "")?.let { t ->
+            try { val thread = forumThreadHtml(t)
+                if (thread.isNotBlank()) return@withContext ForumThreads.titleFromHtml(thread).ifBlank { url } to thread } catch (_: Exception) {}
+        }
         val html = fetchArticleHtml(url)
         val title = try { org.jsoup.Jsoup.parse(html).title().trim() } catch (_: Exception) { "" }
         title.ifEmpty { url } to FullText.extract(html, url) }
@@ -382,6 +410,12 @@ class Repository(val ctx: Context) {
         // whole discussion.
         ForumText.targetFor(a.url, feeds.byId(a.feedId)?.url ?: "")?.let { t ->
             try {
+                // Expanded routes (Lemmy v3/v4 paginated/cursored, Discourse,
+                // Google Help) are validated thread documents: a recognized
+                // thread wins on structure, not on the 200-char text gate.
+                // "" (unrecognized candidate or fetch failure) falls through.
+                val expanded = forumThreadHtml(t)
+                if (expanded.isNotBlank()) return expanded
                 // Member-only Groups.io archives: with an API key set, the
                 // topic comes from api.groups.io instead of the public pages.
                 if (t.kind == ForumText.Kind.GROUPS_IO) { val apiKey = settings.groupsioApiKey()
@@ -401,6 +435,11 @@ class Repository(val ctx: Context) {
                         while (next != null && hops < 5) { val h = fetchText(next); pages += h; next = GroupsIo.parseTopicPage(h, next).nextUrl; hops++ }
                         pages }
                     ForumText.Kind.GOOGLE_GROUPS -> listOf(fetchText(t.jsonUrl + if ("?" in t.jsonUrl) "&hl=en" else "?hl=en"))
+                    // Expanded kinds already failed validation/fetch above:
+                    // fall through to article extraction instead of retrying
+                    // through the unbounded cookie-bearing fetchJson.
+                    ForumText.Kind.LEMMY, ForumText.Kind.DISCOURSE, ForumText.Kind.GOOGLE_SUPPORT ->
+                        throw java.io.IOException("Forum thread route unavailable for ${t.jsonUrl}")
                     else -> listOf(fetchJson(t.jsonUrl)) + (t.commentsUrl?.let { listOf(fetchJson(it)) } ?: emptyList())
                 }
                 val thread = ForumText.buildHtml(payloads, t); if (FullText.plainLength(thread) >= 200) return thread } catch (_: Exception) {}

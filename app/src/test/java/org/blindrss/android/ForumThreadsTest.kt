@@ -1,0 +1,229 @@
+package org.blindrss.android
+
+import kotlinx.coroutines.runBlocking
+import org.blindrss.android.feed.ForumText
+import org.blindrss.android.feed.ForumThreads
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+// Offline fixture tests for the expanded forum routes (issue #1): Lemmy
+// v3/v4 pagination and cursors, Discourse topic JSON paging, and Google
+// Help Community embedded thread_view JSON. The fake fetch records every
+// URL and throws IOException for anything unmapped, so these also pin the
+// request bounds. Device-only proof (real instances, TalkBack order in the
+// reader) is listed in the slice report.
+class ForumThreadsTest {
+
+    private class FakeFetch(private val routes: List<Pair<String, String>>) {
+        val requested = mutableListOf<String>()
+        suspend fun fetch(url: String): String {
+            requested += url
+            for ((needle, body) in routes) if (url.contains(needle)) return body
+            throw java.io.IOException("unexpected url $url")
+        }
+    }
+
+    private fun lemmyPost(id: Int, author: String = "pam", actorHost: String = "lemmy.example") =
+        """{"post_view":{"post":{"id":$id,"name":"A title","body":"Post body here.","ap_id":"https://$actorHost/post/$id","published":"2024-01-02T03:04:05"},"creator":{"name":"$author","actor_id":"https://$actorHost/u/$author"}}}"""
+
+    private fun lemmyComment(id: Int, content: String, path: String, creator: String?, actor: String = "", deleted: Boolean = false) = run {
+        val creatorJson = if (creator == null) "" else ""","creator":{"name":"$creator","actor_id":"$actor"}"""
+        """{"comment":{"id":$id,"content":"$content","path":"$path","published":"2024-01-02T04:00:00"${if (deleted) ","deleted":true" else ""}}$creatorJson}"""
+    }
+
+    // ---- Lemmy v3: page-number pagination, deleted parent keeps its place,
+    // cross-instance author gains the @instance suffix, path order wins.
+    @Test fun lemmyV3PaginationDeletedAndCrossInstance() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(11, "Child reply", "0.10.11", "cid", "https://other.example/u/cid")},${lemmyComment(10, "", "0.10", null, deleted = true)}]}"""
+        val page2 = """{"comments":[${lemmyComment(12, "Second top", "0.12", "sam", "https://lemmy.example/u/sam")}]}"""
+        val fake = FakeFetch(listOf("/api/v3/post" to lemmyPost(42), "page=1" to page1, "page=2" to page2))
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", fake::fetch, pageSize = 2)
+        assertTrue(html.contains("<h1>A title</h1>"))
+        assertTrue(html.contains("#1 Posted by pam"))
+        assertTrue(html.contains("Post body here."))
+        assertTrue(html.contains("[deleted]"))
+        assertTrue(html.contains("cid@other.example"))
+        assertTrue(html.indexOf("[deleted]") < html.indexOf("Child reply"))
+        assertTrue(html.indexOf("Child reply") < html.indexOf("Second top"))
+        assertTrue(html.contains("Reply level 2"))
+        assertEquals(3, fake.requested.size) // post + 2 comment pages, short page stops
+    }
+
+    // ---- Lemmy v4: v3 unavailable, cursor pagination via next_page.
+    @Test fun lemmyV4CursorWhenV3Missing() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(20, "First via cursor", "0.20", "amy", "https://lemmy.example/u/amy")}],"next_page":"abc"}"""
+        val page2 = """{"comments":[${lemmyComment(21, "Second via cursor", "0.21", "ben", "https://lemmy.example/u/ben")}],"next_page":""}"""
+        val fake = FakeFetch(listOf("/api/v4/post" to lemmyPost(7), "page_cursor=abc" to page2, "/api/v4/comment/list" to page1))
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "7", fake::fetch, pageSize = 1)
+        assertTrue(html.contains("First via cursor"))
+        assertTrue(html.contains("Second via cursor"))
+        assertTrue(fake.requested.any { it.contains("page_cursor=abc") })
+        assertFalse(html.contains("truncated"))
+    }
+
+    @Test fun lemmyUnrecognizedHostAndBadIdReturnEmpty() = runBlocking {
+        val fake = FakeFetch(listOf("/api/" to "{}"))
+        assertEquals("", ForumThreads.lemmyHtmlExpanded("https://blog.example", "123", fake::fetch))
+        val wrongId = FakeFetch(listOf("/api/" to lemmyPost(99)))
+        assertEquals("", ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", wrongId::fetch))
+    }
+
+    @Test fun lemmyCommentsParseFailureReturnsEmpty() = runBlocking {
+        val fake = FakeFetch(listOf("/api/v3/post" to lemmyPost(42), "/api/" to lemmyPost(42)))
+        // Post parses on both versions but comments are never JSON.
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", fetch = { url ->
+            if (url.contains("/post?")) lemmyPost(42) else throw java.io.IOException("boom")
+        })
+        assertEquals("", html)
+        assertTrue(fake.requested.isEmpty())
+    }
+
+    @Test fun lemmyCapAddsTruncationNotice() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(30, "One", "0.30", "amy", "https://lemmy.example/u/amy")},${lemmyComment(31, "Two", "0.31", "ben", "https://lemmy.example/u/ben")}]}"""
+        val fake = FakeFetch(listOf("/api/v3/post" to lemmyPost(42), "page=1" to page1))
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", fake::fetch, maxComments = 2, pageSize = 2)
+        assertTrue(html.contains("One"))
+        assertTrue(html.contains("Comments truncated"))
+        assertFalse(html.contains("#4 Comment"))
+    }
+
+    @Test fun lemmyRequestCapBoundsPagination() = runBlocking {
+        val page = """{"comments":[${lemmyComment(40, "Paged", "0.40", "amy", "https://lemmy.example/u/amy")},${lemmyComment(41, "Paged two", "0.41", "ben", "https://lemmy.example/u/ben")}]}"""
+        var calls = 0
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", maxRequests = 1, pageSize = 2, fetch = { url ->
+            calls++; if (url.contains("/post?")) lemmyPost(42) else page
+        })
+        assertEquals(2, calls) // post + one comments request
+        assertTrue(html.contains("Comments truncated"))
+    }
+
+    @Test fun lemmyLegacyHtmlKeepsDeletedAndFailsClosed() {
+        val comments = """{"comments":[{"comment":{"content":"","path":"0.10","deleted":true},"creator":{"name":"gone"}},{"comment":{"content":"Kid","path":"0.10.11"},"creator":{"name":"cid","actor_id":"https://other.example/u/cid"}}]}"""
+        val post = """{"post_view":{"post":{"id":1,"body":"Body","ap_id":"https://lemmy.example/post/1"},"creator":{"name":"pam"}}}"""
+        val html = ForumText.lemmyHtml(post, comments)
+        assertTrue(html.contains("Posted by pam"))
+        assertTrue(html.contains("[deleted]"))
+        assertTrue(html.contains("cid@other.example: Kid") || html.contains("Reply by cid@other.example: Kid"))
+        assertEquals("", ForumText.lemmyHtml(post, "not json"))
+    }
+
+    // ---- Discourse: first page plus posts.json batches, post_number order,
+    // deleted placeholder, @username fallback, cooked HTML sanitized.
+    private fun discoursePost(id: Int, number: Int, cooked: String, name: String = "", username: String = "user$id", replyTo: Int = 0, deletedAt: String = "") =
+        """{"id":$id,"post_number":$number,"username":"$username","name":"$name","cooked":"$cooked","created_at":"2024-01-02T03:04:05.000Z"${if (replyTo > 0) ",\"reply_to_post_number\":$replyTo" else ""}${if (deletedAt.isNotEmpty()) ",\"deleted_at\":\"$deletedAt\"" else ""}}"""
+
+    @Test fun discourseMultiPageDeletedAndSanitized() = runBlocking {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>", name = "Amy A")
+        val p2 = discoursePost(102, 2, "", deletedAt = "2024-01-03T00:00:00.000Z")
+        val p3 = discoursePost(103, 3, "<p>Third <script>alert(1)</script>post</p>")
+        val p4 = discoursePost(104, 4, "<p>Fourth</p>", username = "dan", replyTo = 2)
+        val first = """{"title":"Topic title","post_stream":{"posts":[$p2,$p1],"stream":[101,102,103,104]}}"""
+        val page3 = """{"post_stream":{"posts":[$p3]}}"""
+        val page4 = """{"post_stream":{"posts":[$p4]}}"""
+        val fake = FakeFetch(listOf("posts.json" to page3, "/t/55.json" to first))
+        // posts.json must answer per requested id; route by id instead:
+        val html = ForumThreads.discourseHtmlExpanded("https://forum.example", "55", batchSize = 1, fetch = { url ->
+            fake.requested += url
+            when {
+                url.contains("post_ids[]=103") -> page3
+                url.contains("post_ids[]=104") -> page4
+                url.contains("/t/55.json") -> first
+                else -> throw java.io.IOException("unexpected $url")
+            }
+        })
+        assertTrue(html.contains("<h1>Topic title</h1>"))
+        assertTrue(html.contains("#1 Posted by Amy A"))
+        assertTrue(html.contains("[deleted]"))
+        assertTrue(html.contains("#3 Message by @user103"))
+        assertFalse(html.contains("<script>"))
+        assertTrue(html.contains("Third"))
+        assertTrue(html.contains("#4 Message by @dan"))
+        assertTrue(html.contains("Reply to #2"))
+        assertTrue(html.indexOf("Opening post") < html.indexOf("[deleted]"))
+        assertTrue(html.indexOf("[deleted]") < html.indexOf("Third"))
+        assertEquals(3, fake.requested.size) // topic + 2 single-post batches
+    }
+
+    @Test fun discourseUnrecognizedAndTruncation() = runBlocking {
+        val empty = ForumThreads.discourseHtmlExpanded("https://example.com", "9", fetch = { "{}" })
+        assertEquals("", empty)
+        val p1 = discoursePost(201, 1, "<p>One</p>")
+        val p2 = discoursePost(202, 2, "<p>Two</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1],"stream":[201,202,203]}}"""
+        val html = ForumThreads.discourseHtmlExpanded("https://forum.example", "56", maxPosts = 2, fetch = { url ->
+            if (url.contains("posts.json")) """{"post_stream":{"posts":[$p2]}}""" else first
+        })
+        assertTrue(html.contains("Two"))
+        assertTrue(html.contains("Thread truncated"))
+    }
+
+    // ---- Google Help Community: embedded thread_view JSON (JS string escapes).
+    private fun googlePage(): String {
+        val topicMeta = JSONArray(); topicMeta.put(999); topicMeta.put(1700000000L)
+        val topic = JSONArray(13); topic.put(0, topicMeta); topic.put(8, "Cannot sign in"); topic.put(12, "<p>Help with <b>login</b></p><script>bad()</script>")
+        val postMeta = JSONArray(); postMeta.put(501); postMeta.put(1700000100000L)
+        val post1 = JSONArray(4); post1.put(0, postMeta); post1.put(3, "<p>Try a password reset</p>")
+        val wrap1 = JSONArray(3); wrap1.put(0, post1)
+        val author1 = JSONArray(1); author1.put(0, "ben"); wrap1.put(2, parentOf(author1))
+        val post2 = JSONArray(4); post2.put(0, JSONArray()); post2.put(3, "<p>It's still broken</p>")
+        val wrap2 = JSONArray(3); wrap2.put(0, post2)
+        val author2 = JSONArray(1); author2.put(0, "cy"); wrap2.put(2, parentOf(author2))
+        val replies = JSONArray(); replies.put(wrap1); replies.put(wrap2)
+        val data = JSONArray(40)
+        data.put(1, topic)
+        val opAuthor = JSONArray(1); opAuthor.put(0, "amy"); data.put(3, parentOf(opAuthor))
+        val replyWrap = JSONArray(1); replyWrap.put(0, replies); data.put(39, replyWrap)
+        val json = data.toString()
+        val escaped = json.replace("\\", "\\\\").replace("'", "\\'")
+        return "<html><script>var thread_view='$escaped';</script></html>"
+    }
+    private fun parentOf(inner: JSONArray): JSONArray { val outer = JSONArray(1); outer.put(0, inner); return outer }
+
+    @Test fun googleSupportThreadFromEmbeddedJson() {
+        val html = ForumThreads.googleSupportHtml(googlePage())
+        assertTrue(html.contains("<h1>Cannot sign in</h1>"))
+        assertTrue(html.contains("#1 Posted by amy"))
+        assertTrue(html.contains("2023-11-14"))
+        assertTrue(html.contains("#2 Message by ben"))
+        assertTrue(html.contains("password reset"))
+        assertTrue(html.contains("It's still broken"))
+        assertFalse(html.contains("<script>"))
+        assertTrue(html.indexOf("ben") < html.indexOf("cy"))
+    }
+
+    @Test fun googleSupportFallbacksAndCap() {
+        assertEquals("", ForumThreads.googleSupportHtml("<html>no thread here</html>"))
+        assertEquals("", ForumThreads.googleSupportHtml("<html><script>var thread_view='not json';</script></html>"))
+        val html = ForumThreads.googleSupportHtml(googlePage(), maxPosts = 2)
+        assertTrue(html.contains("Thread truncated"))
+        assertTrue(html.contains("#2 Message by ben"))
+        assertFalse(html.contains("#3 Message"))
+    }
+
+    @Test fun jsStringDecoderEscapes() {
+        assertEquals("AB'\\", ForumThreads.decodeJsString("\\x41\\u0042\\'\\\\"))
+        assertEquals("a\nb", ForumThreads.decodeJsString("a\\nb"))
+    }
+
+    // ---- Detection: candidates for the new routes, ports and schemes.
+    @Test fun forumTargetsNewRoutes() {
+        val lemmy = ForumText.targetFor("https://lemmy.example:8536/post/9", "https://elsewhere.example/feed.xml")
+        assertEquals(ForumText.Kind.LEMMY, lemmy?.kind)
+        assertEquals("https://lemmy.example:8536", lemmy?.origin)
+        assertEquals("9", lemmy?.entityId)
+        val topic = ForumText.targetFor("https://forum.example/t/hello-world/123/4", "")
+        assertEquals(ForumText.Kind.DISCOURSE, topic?.kind)
+        assertEquals("123", topic?.entityId)
+        assertEquals(ForumText.Kind.DISCOURSE, ForumText.targetFor("https://forum.example/t/123", "")?.kind)
+        val google = ForumText.targetFor("https://support.google.com/android/thread/456/how-to-reset", "")
+        assertEquals(ForumText.Kind.GOOGLE_SUPPORT, google?.kind)
+        assertEquals("456", google?.entityId)
+        assertNull(ForumText.targetFor("https://support.google.com/android/answer/1", ""))
+        assertNull(ForumText.targetFor("ftp://lemmy.example/post/9", ""))
+        assertNull(ForumText.targetFor("https://example.com/news/story", "https://example.com/feed"))
+    }
+}

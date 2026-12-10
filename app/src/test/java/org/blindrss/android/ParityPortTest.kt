@@ -97,8 +97,12 @@ class ParityPortTest {
         assertEquals(ForumText.Kind.REDDIT, r?.kind)
         val l = ForumText.targetFor("https://lemmy.world/post/12345", "https://lemmy.world/feeds/c/android.xml")
         assertEquals(ForumText.Kind.LEMMY, l?.kind); assertTrue(l!!.jsonUrl.contains("/api/v3/post?id=12345"))
-        // A WordPress-style /post/123 whose feed lives elsewhere is not a Lemmy target.
-        assertNull(ForumText.targetFor("https://blog.example.com/post/123", "https://other.example/feed"))
+        // A WordPress-style /post/123 is only a Lemmy candidate now (desktop
+        // parity): detection no longer requires a same-host feed, and the
+        // Lemmy route validates a real post_view payload before rendering,
+        // returning "" to fall back to article extraction when absent
+        // (covered in ForumThreadsTest.lemmyUnrecognizedHostAndBadIdReturnEmpty).
+        assertEquals(ForumText.Kind.LEMMY, ForumText.targetFor("https://blog.example.com/post/123", "https://other.example/feed")?.kind)
         assertNull(ForumText.targetFor("https://example.com/news/story", "https://example.com/feed"))
     }
     @Test fun redditThreadRendersPostAndNestedComments() {
