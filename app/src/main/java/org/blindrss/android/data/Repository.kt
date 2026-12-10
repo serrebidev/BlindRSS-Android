@@ -271,6 +271,31 @@ class Repository(val ctx: Context) {
             else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id) }
         }
     }
+    // Bulk delete (issue #16): the behaviour setting is read once, full rows
+    // are re-read (list rows carry no content), and the whole set runs in one
+    // transaction so a failure midway deletes nothing instead of leaving a
+    // half-deleted selection with no record. The deleted-labels sidecar is
+    // maintained exactly as in deleteArticle (archive6): saved on tombstone,
+    // cleared on permanent. Returns (count, ids acted on, behaviour).
+    // Downloaded files and the Up next queue are cleaned up by the caller;
+    // download/chapter/playback rows go here for real deletes.
+    suspend fun deleteArticles(rows: List<ArticleEntity>): Triple<Int, List<String>, String> {
+        val behaviour = settings.deleteBehaviour.first()
+        val target = settings.deleteMoveTarget.first().ifBlank { "Uncategorized" }
+        val done = mutableListOf<String>()
+        db.withTransaction {
+            for (row in rows) {
+                val a = articles.byId(row.id) ?: continue
+                when (behaviour) {
+                    "MOVE" -> articles.setFolder(a.id, target)
+                    "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
+                    else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
+                }
+                done += a.id
+            }
+        }
+        return Triple(done.size, done, behaviour)
+    }
     // Restoring also restores the labels saved beside the tombstone, so a
     // recovered episode comes back quiet and retention-exempt, not ordinary.
     suspend fun restoreDeleted(id: String) { val d = misc.deletedById(id) ?: return; val labels = settings.deletedLabels(id); articles.insertAll(listOf(ArticleEntity(d.id, d.feedId, d.title, d.url, d.content, d.description, d.date, d.author, d.isRead, d.isFavorite, d.mediaUrl, d.mediaType, labels = labels))); misc.purgeDeleted(id); settings.clearDeletedLabels(id) }
@@ -716,19 +741,36 @@ class Repository(val ctx: Context) {
     // Read/favorite changes go through an outbox: sent now when online, kept and retried on every sync when not.
     suspend fun pushRead(a: ArticleEntity, read: Boolean) = queue("R", a, read)
     suspend fun pushFavorite(a: ArticleEntity, fav: Boolean) = queue("F", a, fav)
+    // Bulk push (issue #16): one outbox edit for the whole set and one flush
+    // attempt, instead of an outbox edit plus a provider build per article.
+    // Providers mostly accept one id per call, so the flush still sends per
+    // entry; offline entries stay queued and win over server state on the
+    // next sync, exactly like the per-article path. Returns (queued, sent).
+    suspend fun pushReadBulk(items: List<ArticleEntity>, read: Boolean): Pair<Int, Int> = pushBulk("R", items, read)
+    suspend fun pushFavoriteBulk(items: List<ArticleEntity>, fav: Boolean): Pair<Int, Int> = pushBulk("F", items, fav)
+    private suspend fun pushBulk(kind: String, items: List<ArticleEntity>, value: Boolean): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val ids = items.mapNotNull { a -> if (remoteOf(a) != null) a.id else null }.toSet()
+        if (ids.isEmpty()) return@withContext 0 to 0
+        settings.editOutbox { box -> org.blindrss.android.ui.ArticleOutbox.apply(box, kind, ids, value) }
+        val sent = try { val p = buildProvider(); if (p == null) 0 else flushOutbox(p) } catch (_: Exception) { 0 }
+        ids.size to sent
+    }
     private suspend fun queue(kind: String, a: ArticleEntity, value: Boolean) = withContext(Dispatchers.IO) {
         remoteOf(a) ?: return@withContext
         settings.editOutbox { box -> box.filterNot { it.startsWith("$kind|${a.id}|") }.toSet() + "$kind|${a.id}|${if (value) 1 else 0}" }
         try { flushOutbox(buildProvider() ?: return@withContext) } catch (_: Exception) {}
     }
     // Stops at the first failure (usually offline); entries whose article is gone are dropped.
-    private suspend fun flushOutbox(p: SyncProvider) {
+    // Returns how many entries were actually sent to the provider.
+    private suspend fun flushOutbox(p: SyncProvider): Int {
+        var sent = 0
         for (entry in settings.outbox.first()) {
             val (kind, id, value) = entry.split("|").takeIf { it.size == 3 } ?: run { settings.editOutbox { it - entry }; null } ?: continue
             val remote = articles.byId(id)?.let { remoteOf(it) }
-            try { if (remote != null) { if (kind == "R") p.setRead(remote, value == "1") else p.setFavorite(remote, value == "1") } } catch (_: Exception) { return }
+            try { if (remote != null) { if (kind == "R") p.setRead(remote, value == "1") else p.setFavorite(remote, value == "1"); sent++ } } catch (_: Exception) { return sent }
             settings.editOutbox { it - entry }
         }
+        return sent
     }
     suspend fun saveToIntegrations(a: ArticleEntity) = withContext(Dispatchers.IO) {
         val id = remoteOf(a) ?: throw java.io.IOException("This article is not from your provider")

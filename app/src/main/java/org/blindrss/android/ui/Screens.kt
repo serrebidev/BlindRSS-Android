@@ -2,6 +2,7 @@ package org.blindrss.android.ui
 import android.content.Intent
 import android.net.Uri
 import android.text.Html
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
@@ -18,13 +20,18 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.blindrss.android.R
 import org.blindrss.android.data.*
 import org.blindrss.android.feed.FullText
@@ -48,7 +55,10 @@ fun LiveAnnouncer(vm: AppViewModel) {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, onReadInApp: () -> Unit = onOpen, vm: AppViewModel, prefs: ListReadingPrefs = ListReadingPrefs()) {
+fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, onReadInApp: () -> Unit = onOpen, vm: AppViewModel, prefs: ListReadingPrefs = ListReadingPrefs(),
+    selectionMode: Boolean = false, selected: Boolean = false,
+    onToggleSelect: (ArticleEntity) -> Unit = {}, onEnterSelection: (ArticleEntity) -> Unit = {},
+    onRowFocused: (ArticleEntity) -> Unit = {}, focusRequester: FocusRequester? = null) {
     val ctx = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     val feedTitle = feeds.firstOrNull { it.id == a.feedId }?.title ?: ""
@@ -72,28 +82,50 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
             ctx.getString(R.string.speech_from), ctx.getString(R.string.speech_by),
             ctx.getString(R.string.speech_favorite), ctx.getString(R.string.speech_has_media),
             ctx.getString(R.string.speech_untitled)))
+    val isSelected = selected
     Box(Modifier.fillMaxWidth()) {
-        Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).semantics(mergeDescendants = true) {
-            contentDescription = "$speech Double tap to open. Double tap and hold for actions."
-            stateDescription = if (a.isRead) "Read" else "Unread"
-            customActions = listOf(
-                CustomAccessibilityAction(if (a.isRead) "Mark unread" else "Mark read") { vm.setRead(a, !a.isRead); true },
-                CustomAccessibilityAction(if (a.isFavorite) "Remove favorite" else "Add favorite") { vm.toggleFavorite(a); true },
-                CustomAccessibilityAction("Open externally") { vm.openInBrowser(ctx, a); true },
-                CustomAccessibilityAction("Read in app") { onReadInApp(); true },
-                CustomAccessibilityAction("Read aloud") { vm.readAloud(a); true },
-                CustomAccessibilityAction("Share") { shareText(ctx, a.title, a.url); true },
-            ) + listOfNotNull(if (canSave && a.remoteId != null) CustomAccessibilityAction("Save to integrations") { vm.saveToIntegrations(a); true } else null) + listOf(
-                CustomAccessibilityAction("Delete") { doDelete(); true }
-            ) + (if (playable) listOf(
-                CustomAccessibilityAction("Play") { vm.play(a); true },
-                CustomAccessibilityAction("Play next") { vm.playNext(a); true },
-                CustomAccessibilityAction("Add to Up next") { vm.enqueue(a); true },
-                if (downloaded) CustomAccessibilityAction("Delete download") { vm.deleteDownload(a); true } else CustomAccessibilityAction("Download episode") { vm.download(a); true },
+        Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+            .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+            .onFocusChanged { if (it.isFocused) onRowFocused(a) }
+            .semantics(mergeDescendants = true) {
+            if (selectionMode) {
+                // Real selected/toggleable state alongside read/favorite state;
+                // double tap toggles, there is no open action in this mode.
+                contentDescription = "$speech ${if (isSelected) "Selected." else "Not selected."} Double tap to ${if (isSelected) "remove from selection." else "select."}"
+                stateDescription = listOf(if (isSelected) "Selected" else "Not selected", if (a.isRead) "Read" else "Unread", if (a.isFavorite) "Favorite" else "Not favorite").joinToString(", ")
+                selected = isSelected
+                toggleableState = if (isSelected) ToggleableState.On else ToggleableState.Off
+                role = Role.Checkbox
+                customActions = listOf(
+                    CustomAccessibilityAction(if (isSelected) "Remove from selection" else "Select article") { onToggleSelect(a); true }
+                )
+            } else {
+                contentDescription = "$speech Double tap to open. Double tap and hold for actions."
+                stateDescription = if (a.isRead) "Read" else "Unread"
+                customActions = listOf(
+                    CustomAccessibilityAction(if (a.isRead) "Mark unread" else "Mark read") { vm.setRead(a, !a.isRead); true },
+                    CustomAccessibilityAction(if (a.isFavorite) "Remove favorite" else "Add favorite") { vm.toggleFavorite(a); true },
+                    CustomAccessibilityAction("Open externally") { vm.openInBrowser(ctx, a); true },
+                    CustomAccessibilityAction("Read in app") { onReadInApp(); true },
+                    CustomAccessibilityAction("Read aloud") { vm.readAloud(a); true },
+                    CustomAccessibilityAction("Share") { shareText(ctx, a.title, a.url); true },
+                    CustomAccessibilityAction("Select article") { onEnterSelection(a); true },
+                ) + listOfNotNull(if (canSave && a.remoteId != null) CustomAccessibilityAction("Save to integrations") { vm.saveToIntegrations(a); true } else null) + listOf(
+                    CustomAccessibilityAction("Delete") { doDelete(); true }
+                ) + (if (playable) listOf(
+                    CustomAccessibilityAction("Play") { vm.play(a); true },
+                    CustomAccessibilityAction("Play next") { vm.playNext(a); true },
+                    CustomAccessibilityAction("Add to Up next") { vm.enqueue(a); true },
+                    if (downloaded) CustomAccessibilityAction("Delete download") { vm.deleteDownload(a); true } else CustomAccessibilityAction("Download episode") { vm.download(a); true },
                 CustomAccessibilityAction("Download as") { askFormat = true; true }
-            ) else emptyList())
-        }.combinedClickable(onClick = { onOpen() }, onLongClick = { menu = true })) {
+                ) else emptyList())
+            }
+        }.combinedClickable(onClick = { if (selectionMode) onToggleSelect(a) else onOpen() }, onLongClick = { if (selectionMode) onToggleSelect(a) else menu = true })) {
             Column(Modifier.padding(12.dp)) {
+                if (selectionMode) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(selected, { onToggleSelect(a) }, Modifier.semantics { contentDescription = if (selected) "Selected" else "Not selected" })
+                    Text(if (selected) "Selected" else "Not selected", style = MaterialTheme.typography.labelLarge)
+                }
                 Text(a.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                 if (feedTitle.isNotEmpty()) Text(feedTitle, style = MaterialTheme.typography.labelMedium)
                 Text(dateStr, style = MaterialTheme.typography.labelSmall)
@@ -115,6 +147,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
             DropdownMenuItem({ Text("Read in app") }, { menu = false; onReadInApp() })
             DropdownMenuItem({ Text("Read aloud") }, { menu = false; vm.readAloud(a) })
             DropdownMenuItem({ Text("Share") }, { menu = false; shareText(ctx, a.title, a.url) })
+            DropdownMenuItem({ Text("Select article") }, { menu = false; onEnterSelection(a) })
             if (canSave && a.remoteId != null) DropdownMenuItem({ Text("Save to integrations") }, { menu = false; vm.saveToIntegrations(a) })
             DropdownMenuItem({ Text("Delete") }, { menu = false; doDelete() })
         }
@@ -126,11 +159,157 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
 }
 
 @Composable
-fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: NavController, vm: AppViewModel, emptyText: String) {
+fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: NavController, vm: AppViewModel, emptyText: String,
+    scopeKey: String = "all", lockedRead: ReadFilter? = null, lockMedia: Boolean = false) {
     val ctx = LocalContext.current
     val prefs by vm.repo.settings.listPrefs.collectAsState(ListReadingPrefs())
-    if (articles.isEmpty()) { Text(emptyText, Modifier.padding(16.dp).semantics { contentDescription = emptyText }); return }
-    LazyColumn { items(articles, key = { it.id }) { a -> ArticleRow(a, feeds, onOpen = { vm.openArticle(ctx, a, nav) }, onReadInApp = { nav.navigate("reader/${Uri.encode(a.id)}") }, vm = vm, prefs = prefs) } }
+    val sortPrefs by vm.repo.settings.articleSort.collectAsState(ArticleSortPrefs())
+    val scope = rememberCoroutineScope()
+    // Per-view filter state, saved across rotation and reset when the scope
+    // (mode, feed, search query, smart folder, category) changes. Mode views
+    // lock the dimension that defines them: a persisted "read only" filter
+    // must never silently empty the Unread view, nor re-filter Podcasts.
+    var showControls by rememberSaveable(scopeKey) { mutableStateOf(false) }
+    var readFilterName by rememberSaveable(scopeKey) { mutableStateOf(ReadFilter.ALL.name) }
+    var mediaFilterName by rememberSaveable(scopeKey) { mutableStateOf(MediaFilter.ALL.name) }
+    val readFilter = lockedRead ?: runCatching { ReadFilter.valueOf(readFilterName) }.getOrDefault(ReadFilter.ALL)
+    val mediaFilter = if (lockMedia) MediaFilter.ALL else runCatching { MediaFilter.valueOf(mediaFilterName) }.getOrDefault(MediaFilter.ALL)
+    val feedTitles = remember(feeds) { feeds.associate { it.id to it.title } }
+    // Sort/filter runs off the main thread; the whole library is in memory.
+    val displayed by produceState(initialValue = articles, articles, sortPrefs, readFilter, mediaFilter, feedTitles) {
+        value = withContext(Dispatchers.Default) { applyListQuery(articles, feedTitles, sortPrefs, readFilter, mediaFilter, { vm.canPlay(it) }) }
+    }
+    var pendingCountAnnounce by remember { mutableStateOf(false) }
+    LaunchedEffect(displayed) { if (pendingCountAnnounce) { pendingCountAnnounce = false; vm.announce("${displayed.size} articles shown.") } }
+    // Selection state is scoped and saved; ids that leave the underlying
+    // list are pruned, and the count acted on is always the selection
+    // intersected with what is currently displayed.
+    var selecting by rememberSaveable(scopeKey) { mutableStateOf(false) }
+    var selectedIdsList by rememberSaveable(scopeKey) { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(articles) {
+        val present = articles.map { it.id }.toSet()
+        val pruned = selectedIdsList.filter { it in present }.toSet()
+        if (pruned != selectedIdsList) selectedIdsList = pruned
+    }
+    val selectedIds = selectedIdsList.toSet()
+    val effectiveSelected = remember(displayed, selectedIdsList) { displayed.filter { it.id in selectedIds } }
+    fun toggleSelect(a: ArticleEntity) {
+        val now = if (a.id in selectedIds) selectedIdsList - a.id else selectedIdsList + a.id
+        selectedIdsList = now
+        val shown = displayed.count { it.id in now }
+        vm.announce("${if (a.id in now) "Selected" else "Removed from selection"}: ${a.title}. $shown selected.")
+    }
+    // Focus anchor: remember the row TalkBack was on; when it disappears
+    // (mark read in Unread, delete, filter change) move focus to the nearest
+    // surviving row and scroll it into view. Rows are keyed by id, so a
+    // surviving row keeps its node across reshuffles.
+    val listState = rememberLazyListState()
+    val focusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    var anchorId by rememberSaveable(scopeKey) { mutableStateOf("") }
+    var anchorIndex by rememberSaveable(scopeKey) { mutableStateOf(0) }
+    var previousIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(displayed) {
+        val ids = displayed.map { it.id }
+        if (ids.isNotEmpty() && anchorId.isNotEmpty() && anchorId !in ids && previousIds.isNotEmpty()) {
+            val target = nearestSurvivorIndex(ids, previousIds, anchorIndex)
+            if (target >= 0) {
+                listState.scrollToItem(target)
+                anchorId = ids[target]; anchorIndex = target
+                try { focusRequesters[ids[target]]?.requestFocus() } catch (_: Exception) {}
+            }
+        } else if (anchorId.isNotEmpty() && anchorId in ids) {
+            anchorIndex = ids.indexOf(anchorId)
+        }
+        previousIds = ids
+    }
+    BackHandler(enabled = selecting) {
+        selecting = false; selectedIdsList = emptySet()
+        vm.announce("Selection mode exited. No articles selected.")
+    }
+    val deleteBehaviour by vm.repo.settings.deleteBehaviour.collectAsState("TOMBSTONE")
+    val deleteTarget by vm.repo.settings.deleteMoveTarget.collectAsState("Uncategorized")
+    var askBulkDelete by remember { mutableStateOf(false) }
+    if (askBulkDelete) AlertDialog(onDismissRequest = { askBulkDelete = false },
+        title = { Text("Delete selected articles?") },
+        text = { Text("${effectiveSelected.size} selected articles. " + when (deleteBehaviour) {
+            "PERMANENT" -> "They will be permanently deleted and cannot be undone."
+            "MOVE" -> "They will be moved to $deleteTarget."
+            else -> "They will be moved to Deleted Articles, where they can be restored." }) },
+        confirmButton = { TextButton({ askBulkDelete = false; val items = effectiveSelected; selectedIdsList = emptySet(); selecting = false; vm.bulkDelete(items) }) { Text("Delete") } },
+        dismissButton = { TextButton({ askBulkDelete = false }) { Text("Cancel") } })
+    Column {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { showControls = !showControls }, Modifier.semantics { contentDescription = if (showControls) "Hide sort and filter controls" else "Show sort and filter controls" }) { Text(if (showControls) "Hide sort and filter" else "Sort and filter") }
+            if (!selecting) OutlinedButton(onClick = { selecting = true; vm.announce("Selection mode. Double tap articles to select them. ${effectiveSelected.size} selected.") }, Modifier.semantics { contentDescription = "Select articles for bulk actions" }) { Text("Select articles") }
+        }
+        if (showControls) Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Text("Sort by", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(ArticleSortField.values().toList()) { f ->
+                    FilterChip(sortPrefs.field == f, { pendingCountAnnounce = true; scope.launch { vm.repo.settings.setArticleSort(sortPrefs.copy(field = f)) }; vm.announce("Sorted by ${f.label}") },
+                        { Text(f.label) }, modifier = Modifier.semantics { contentDescription = "Sort by ${f.label}" })
+                }
+            }
+            val otherDirection = if (sortPrefs.direction == SortDirection.DESCENDING) SortDirection.ASCENDING else SortDirection.DESCENDING
+            TextButton(onClick = { pendingCountAnnounce = true; scope.launch { vm.repo.settings.setArticleSort(sortPrefs.copy(direction = otherDirection)) }; vm.announce("Sort ${otherDirection.label.lowercase()}") },
+                Modifier.semantics { contentDescription = "Sort direction ${sortPrefs.direction.label}. Activate to switch to ${otherDirection.label.lowercase()}" }) { Text("Direction: ${sortPrefs.direction.label} — switch to ${otherDirection.label.lowercase()}") }
+            if (lockedRead == null) {
+                Text("Read filter", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ReadFilter.values().toList()) { r ->
+                        FilterChip(readFilter == r, { readFilterName = r.name; pendingCountAnnounce = true },
+                            { Text(r.label) }, modifier = Modifier.semantics { contentDescription = "Read filter ${r.label}" })
+                    }
+                }
+            }
+            if (!lockMedia) {
+                Text("Media filter", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(MediaFilter.values().toList()) { m ->
+                        FilterChip(mediaFilter == m, { mediaFilterName = m.name; pendingCountAnnounce = true },
+                            { Text(m.label) }, modifier = Modifier.semantics { contentDescription = "Media filter ${m.label}" })
+                    }
+                }
+            }
+        }
+        if (selecting) Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Text("${effectiveSelected.size} selected", Modifier.semantics { heading(); contentDescription = "${effectiveSelected.size} articles selected" }, style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { selectedIdsList = displayed.map { it.id }.toSet(); vm.announce("${displayed.size} articles selected.") },
+                Modifier.semantics { contentDescription = "Select all ${displayed.size} articles in this list" }) { Text("Select all in list") }
+            OutlinedButton(onClick = { selectedIdsList = emptySet(); vm.announce("Selection cleared.") },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Clear selection" }) { Text("Clear selection") }
+            Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetRead(items, true) },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles read" }) { Text("Mark selected read") }
+            Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetRead(items, false) },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Mark ${effectiveSelected.size} selected articles unread" }) { Text("Mark selected unread") }
+            Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetFavorite(items, true) },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Favorite ${effectiveSelected.size} selected articles" }) { Text("Favorite selected") }
+            Button(onClick = { val items = effectiveSelected; selectedIdsList = emptySet(); vm.bulkSetFavorite(items, false) },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Remove favorite from ${effectiveSelected.size} selected articles" }) { Text("Remove favorite from selected") }
+            Button(onClick = { askBulkDelete = true },
+                enabled = effectiveSelected.isNotEmpty(), Modifier.semantics { contentDescription = "Delete ${effectiveSelected.size} selected articles" }) { Text("Delete selected") }
+            OutlinedButton(onClick = { selecting = false; selectedIdsList = emptySet(); vm.announce("Selection mode exited. No articles selected.") },
+                Modifier.semantics { contentDescription = "Exit selection mode" }) { Text("Exit selection mode") }
+        }
+        if (articles.isEmpty()) {
+            Text(emptyText, Modifier.padding(16.dp).semantics { contentDescription = emptyText })
+        } else if (displayed.isEmpty()) {
+            Text("No articles match the current filters. The filters hid every article in this list.", Modifier.padding(16.dp).semantics { contentDescription = "No articles match the current filters. The filters hid every article in this list." })
+            OutlinedButton(onClick = { if (lockedRead == null) readFilterName = ReadFilter.ALL.name; if (!lockMedia) mediaFilterName = MediaFilter.ALL.name; pendingCountAnnounce = true },
+                Modifier.padding(horizontal = 16.dp).semantics { contentDescription = "Clear read and media filters" }) { Text("Clear filters") }
+        } else {
+            LazyColumn(state = listState) {
+                items(displayed, key = { it.id }) { a ->
+                    ArticleRow(a, feeds, onOpen = { vm.openArticle(ctx, a, nav) }, onReadInApp = { nav.navigate("reader/${Uri.encode(a.id)}") }, vm = vm, prefs = prefs,
+                        selectionMode = selecting, selected = a.id in selectedIds,
+                        onToggleSelect = { toggleSelect(it) },
+                        onEnterSelection = { selecting = true; selectedIdsList = setOf(it.id); vm.announce("Selection mode. Selected: ${it.title}. 1 selected.") },
+                        onRowFocused = { anchorId = it.id; anchorIndex = displayed.indexOfFirst { row -> row.id == it.id }.coerceAtLeast(0) },
+                        focusRequester = focusRequesters.getOrPut(a.id) { FocusRequester() })
+                }
+            }
+        }
+    }
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -242,7 +421,7 @@ fun ArticlesScreen(nav: NavController, vm: AppViewModel, mode: String) {
     val articles by flow.collectAsState(emptyList())
     val title = when (mode) { "unread" -> "Unread"; "read" -> "Read"; "favorites" -> "Favorites"; "podcasts" -> "Podcast Episodes"; else -> "All Articles" }
     Scaffold(topBar = { TopAppBar(title = { Text(title, Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }, actions = { IconButton(onClick = { vm.markAllRead() }, Modifier.semantics { contentDescription = "Mark all read" }) { Icon(Icons.Filled.DoneAll, null) } }) }) { pad ->
-        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(articles, feeds, nav, vm, "No articles. Add a feed or refresh.") }
+        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(articles, feeds, nav, vm, "No articles. Add a feed or refresh.", scopeKey = "mode:$mode", lockedRead = when (mode) { "unread" -> ReadFilter.UNREAD; "read" -> ReadFilter.READ; else -> null }, lockMedia = mode == "podcasts") }
     }
 }
 
@@ -273,7 +452,7 @@ fun FeedArticlesScreen(nav: NavController, vm: AppViewModel, feedId: Long) {
                     }
                 }
             }
-            ArticleList(articles, feeds, nav, vm, "No articles in this feed yet. Use Refresh feed at the top to check for new articles.") }
+            ArticleList(articles, feeds, nav, vm, "No articles in this feed yet. Use Refresh feed at the top to check for new articles.", scopeKey = "feed:$feedId") }
     }
 }
 
@@ -384,11 +563,11 @@ fun SearchScreen(nav: NavController, vm: AppViewModel) {
     val feeds by vm.feeds.collectAsState()
     // Search scope (Settings > Reading): titles only, or titles and text.
     val titlesOnly by vm.repo.settings.searchTitlesOnly.collectAsState(false)
-    val results by remember(q, titlesOnly) { if (q.isBlank()) kotlinx.coroutines.flow.flowOf(emptyList()) else if (titlesOnly) vm.repo.articles.searchTitles(q) else vm.repo.articles.search(q) }.collectAsState(emptyList())
+    val results by remember(q, titlesOnly) { if (q.isBlank()) kotlinx.coroutines.flow.flowOf(emptyList()) else if (titlesOnly) vm.repo.articles.searchTitles(escapeLike(q)) else vm.repo.articles.search(escapeLike(q)) }.collectAsState(emptyList())
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.search), Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp)) {
             OutlinedTextField(q, { q = it }, label = { Text(stringResource(R.string.search_articles)) }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Search articles edit field" }, singleLine = true)
-            ArticleList(results, feeds, nav, vm, if (q.isBlank()) "Type to search titles and content." else "No results for $q")
+            ArticleList(results, feeds, nav, vm, if (q.isBlank()) "Type to search titles and content." else "No results for $q", scopeKey = "search:$q")
         }
     }
 }
@@ -528,7 +707,7 @@ fun CategoryArticlesScreen(nav: NavController, vm: AppViewModel, name: String) {
     val feedCat = feeds.associate { it.id to it.category }
     val matched = remember(all, name) { all.filter { a -> if (name.startsWith("Label: ")) name.removePrefix("Label: ") in a.labels.split(",").map { it.trim() } else (a.folder ?: feedCat[a.feedId] ?: "Uncategorized") == name } }
     Scaffold(topBar = { TopAppBar(title = { Text(name, Modifier.semantics { heading() }) }, navigationIcon = { IconButton(onClick = { nav.popBackStack() }, Modifier.semantics { contentDescription = ctx.getString(R.string.back) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) } }) }) { pad ->
-        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(matched, feeds, nav, vm, "No articles in $name") }
+        Column(Modifier.padding(pad)) { LiveAnnouncer(vm); ArticleList(matched, feeds, nav, vm, "No articles in $name", scopeKey = "category:$name") }
     }
 }
 

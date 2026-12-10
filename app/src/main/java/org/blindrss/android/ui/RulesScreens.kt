@@ -162,7 +162,7 @@ fun SmartFoldersScreen(nav: NavController, vm: AppViewModel) {
                     "Edit smart folder" to { loadFolder(f) },
                     "Delete smart folder" to { scope.launch(Dispatchers.IO) { try { vm.repo.misc.deleteSmart(f) } catch (_: Exception) {} } }
                 )) } }
-            selected?.let { f -> Text("Results for ${f.name}", Modifier.semantics { heading() }); ArticleList(matched, feeds, nav, vm, "No matching articles.") }
+            selected?.let { f -> Text("Results for ${f.name}", Modifier.semantics { heading() }); ArticleList(matched, feeds, nav, vm, "No matching articles.", scopeKey = "smart:${f.id}") }
         }
     }
 }

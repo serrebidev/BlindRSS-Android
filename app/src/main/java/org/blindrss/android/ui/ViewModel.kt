@@ -102,7 +102,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleMute(f: FeedEntity) { viewModelScope.launch { try { repo.feeds.setMuted(f.id, !f.muted); announce(if (f.muted) "Notifications on for ${f.title}" else "Notifications muted for ${f.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not change notifications for ${f.title}") } } }
     fun setRead(a: ArticleEntity, read: Boolean) { viewModelScope.launch { try { repo.articles.setRead(a.id, read); repo.pushRead(a, read); announce(if (read) "Marked read: ${a.title}" else "Marked unread: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not mark ${a.title}") } } }
     fun toggleFavorite(a: ArticleEntity) { viewModelScope.launch { try { repo.articles.setFavorite(a.id, !a.isFavorite); repo.pushFavorite(a, !a.isFavorite); announce(if (!a.isFavorite) "Favorited: ${a.title}" else "Removed favorite: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not change favorite for ${a.title}") } } }
-    fun deleteArticle(a: ArticleEntity) { viewModelScope.launch { try { repo.deleteArticle(a); announce("Deleted: ${a.title}. Available in Deleted Articles.") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not delete ${a.title}: ${e.message}") } } }
+    fun deleteArticle(a: ArticleEntity) { viewModelScope.launch { try { repo.deleteArticle(a)
+        announce(when (repo.settings.deleteBehaviour.first()) {
+            "PERMANENT" -> "Deleted permanently: ${a.title}. It cannot be undone."
+            "MOVE" -> "Moved: ${a.title} to ${repo.settings.deleteMoveTarget.first().ifBlank { "Uncategorized" }}."
+            else -> "Deleted: ${a.title}. Available in Deleted Articles." })
+    } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not delete ${a.title}: ${e.message}") } } }
+    // Bulk actions (issue #16): set an explicit state on the selected rows
+    // only, skipping rows already there; one local chunked write, one outbox
+    // edit and flush via the same provider paths as single-row actions, and
+    // one announcement. The announcement never claims the server changed
+    // when entries are only queued.
+    fun bulkSetRead(items: List<ArticleEntity>, read: Boolean) { viewModelScope.launch { try {
+        val targets = items.filter { it.isRead != read }
+        if (targets.isEmpty()) { announce(if (read) "No selected articles need marking read." else "No selected articles need marking unread."); return@launch }
+        var changed = 0; for (chunk in chunkIds(targets.map { it.id })) changed += repo.articles.setReadBulk(chunk, read)
+        val (queued, sent) = repo.pushReadBulk(targets, read)
+        announce(buildString { append("$changed marked ${if (read) "read" else "unread"}.")
+            if (queued > 0) append(" $sent synced to your provider; ${queued - sent} queued for the next sync.") })
+    } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not mark the selected articles: ${e.message}") } } }
+    fun bulkSetFavorite(items: List<ArticleEntity>, favorite: Boolean) { viewModelScope.launch { try {
+        val targets = items.filter { it.isFavorite != favorite }
+        if (targets.isEmpty()) { announce(if (favorite) "No selected articles need favoriting." else "No selected articles need their favorite removed."); return@launch }
+        var changed = 0; for (chunk in chunkIds(targets.map { it.id })) changed += repo.articles.setFavoriteBulk(chunk, favorite)
+        val (queued, sent) = repo.pushFavoriteBulk(targets, favorite)
+        announce(buildString { append("$changed ${if (favorite) "favorited" else "had favorite removed"}.")
+            if (queued > 0) append(" $sent synced to your provider; ${queued - sent} queued for the next sync.") })
+    } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not change favorites for the selected articles: ${e.message}") } } }
+    fun bulkDelete(items: List<ArticleEntity>) { viewModelScope.launch { try {
+        val (count, ids, behaviour) = repo.deleteArticles(items)
+        if (behaviour != "MOVE") for (id in ids) { try { player.removeArticle(id); Downloads.delete(repo, id) } catch (_: Exception) {} }
+        announce(when (behaviour) {
+            "PERMANENT" -> "$count articles deleted permanently. They cannot be undone."
+            "MOVE" -> "$count articles moved to ${repo.settings.deleteMoveTarget.first().ifBlank { "Uncategorized" }}."
+            else -> "$count articles deleted. Available in Deleted Articles." })
+    } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not delete the selected articles: ${e.message}. No articles were deleted.") } } }
     fun restoreDeleted(id: String) { viewModelScope.launch { repo.restoreDeleted(id); announce("Article restored") } }
     fun purgeDeleted(id: String) { viewModelScope.launch { repo.purgeDeletedArticle(id); announce("Article permanently deleted") } }
     fun purgeAllDeleted() { viewModelScope.launch { repo.purgeAllDeletedArticles(); announce("All deleted articles purged") } }
@@ -143,7 +177,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             date = System.currentTimeMillis(), mediaUrl = if (direct) u else null, mediaType = if (direct) "audio" else null)
         play(a) }
     // Episodes, YouTube videos (InnerTube, every device), and pages yt-dlp can play on supported devices.
-    fun canPlay(a: ArticleEntity) = a.mediaUrl != null || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url) || (Ytdl.supported() && (isYouTube(a.url) || org.blindrss.android.feed.MediaSites.isPlayablePage(a.url)))
+    // Single "playable" definition for row Play actions and the media
+    // filter alike. A blank mediaUrl is not playable content.
+    fun canPlay(a: ArticleEntity) = !a.mediaUrl.isNullOrBlank() || org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url) || (Ytdl.supported() && (isYouTube(a.url) || org.blindrss.android.feed.MediaSites.isPlayablePage(a.url)))
     fun play(a: ArticleEntity) { viewModelScope.launch { try { player.play(a); announce(if (a.mediaUrl == null) "Loading audio: ${a.title}" else "Playing: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Playback failed: ${e.message}") } } }
     fun playNext(a: ArticleEntity) { viewModelScope.launch { try { player.playNext(a); announce("Playing next: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not play next: ${e.message}") } } }
     fun enqueue(a: ArticleEntity) { viewModelScope.launch { try { player.enqueue(a); announce("Added to Up next: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not add to Up next: ${e.message}") } } }

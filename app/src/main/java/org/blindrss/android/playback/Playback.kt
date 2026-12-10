@@ -211,6 +211,9 @@ class PlayerController private constructor(private val ctx: Context, private val
     suspend fun enqueue(a: ArticleEntity) { leaveSpoken(); if ((0 until exo.mediaItemCount).any { exo.getMediaItemAt(it).mediaId == a.id }) return
         exo.addMediaItem(itemFor(a)); if (exo.mediaItemCount == 1) exo.prepare() }
     private fun removeById(id: String) { (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == id && it != exo.currentMediaItemIndex }?.let { exo.removeMediaItem(it) } }
+    // Bulk delete drops queued episodes so deleted articles do not play from
+    // Up next; the currently playing item is left playing.
+    fun removeArticle(id: String) { removeById(id) }
     fun removeAt(i: Int) { if (i in 0 until exo.mediaItemCount) exo.removeMediaItem(i) }
     fun playAt(i: Int) { if (i in 0 until exo.mediaItemCount) { remotePlayer?.let { runCatching { it.stopReceiver() }; detachRemote() }; connect(); exo.seekTo(i, C.TIME_UNSET); exo.prepare(); exo.play() } }
     fun moveUp(i: Int) { if (i in 1 until exo.mediaItemCount) exo.moveMediaItem(i, i - 1) }
