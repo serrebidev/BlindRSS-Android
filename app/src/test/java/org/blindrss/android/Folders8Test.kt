@@ -1,6 +1,7 @@
 package org.blindrss.android
 
 import org.blindrss.android.data.FeedEntity
+import org.blindrss.android.data.FolderNode
 import org.blindrss.android.data.FolderPath
 import org.blindrss.android.data.FolderTree
 import org.blindrss.android.feed.Opml
@@ -77,9 +78,17 @@ class Folders8Test {
         val closed = FolderTree.flattenVisible(roots, emptySet())
         assertTrue(closed.none { it is FeedEntity })
         assertEquals(roots.size, closed.size)
+        // Per-folder collapse (Screens CategoryRow derives open/toggle from
+        // the node's own membership in expanded): expanding News reveals
+        // the Canada row only; its feeds stay hidden until Canada itself
+        // is expanded, so no row ever shows Collapsed with feeds visible.
         val openNews = FolderTree.flattenVisible(roots, setOf("News"))
-        assertTrue(openNews.any { it is FeedEntity && it.id == 1L })
+        assertTrue(openNews.any { it is FolderNode && it.encoded == "News / Canada" })
+        assertTrue(openNews.none { it is FeedEntity && it.id == 1L })
         assertTrue(openNews.none { it is FeedEntity && it.id == 2L })
+        val openCanada = FolderTree.flattenVisible(roots, setOf("News", "News / Canada"))
+        assertTrue(openCanada.any { it is FeedEntity && it.id == 1L })
+        assertTrue(openCanada.none { it is FeedEntity && it.id == 2L })
         val openAll = FolderTree.flattenVisible(roots, setOf("News", "News / Canada", "Sports"))
         assertEquals(2, openAll.count { it is FeedEntity })
     }
