@@ -11,8 +11,8 @@ android {
         applicationId = "org.blindrss.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.16.2"
+        versionCode = 27
+        versionName = "0.17.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // GitHub runners: the owner key sits outside ~/.android, so the release workflow names it.
@@ -23,6 +23,7 @@ android {
     buildFeatures { compose = true }
     // yt-dlp's Python, FFmpeg and QuickJS run as executables from the native library folder, so it must be extracted.
     packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += "**/*.zip.so" } } // the .zip.so files are archives, not ELF
+    testOptions { unitTests.isIncludeAndroidResources = true } // ArchiveRoomTest runs Room on Robolectric
 }
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
@@ -49,6 +50,7 @@ dependencies {
     implementation(project(":ytdl"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303") // real org.json; android.jar ships stubs
+    testImplementation("org.robolectric:robolectric:4.14.1") // Room in-memory tests on the JVM (ArchiveRoomTest)
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }

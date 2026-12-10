@@ -16,6 +16,16 @@ object FetchIdentity {
         "FIREFOX" -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
         else -> "BlindRSS-Android/1.0"
     }
+    // The headers a feed/page fetch carries. Stored site cookies belong to the
+    // sites the listener saved them for, never to the Wayback Machine: archive
+    // fetches (CDX index and snapshots, automatic or manual) carry the
+    // user-agent only, no Cookie and no other stored credential.
+    fun isArchiveHost(url: String): Boolean {
+        val host = try { java.net.URI(url).host?.lowercase() } catch (_: Exception) { null } ?: return false
+        return host == "archive.org" || host.endsWith(".archive.org")
+    }
+    fun requestHeaders(url: String, ua: String, cookies: String, archive: Boolean = false): List<Pair<String, String>> =
+        if (cookies.isBlank() || archive || isArchiveHost(url)) listOf("User-Agent" to ua) else listOf("User-Agent" to ua, "Cookie" to cookies)
     // A pasted Cookie header is sent verbatim; strip anything that is not a
     // header-safe cookie string so a bad paste cannot break every fetch.
     fun sanitizeCookies(raw: String): String = raw.trim().replace(Regex("[\\r\\n]"), "").take(4096)

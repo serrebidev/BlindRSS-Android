@@ -28,18 +28,20 @@ class Repository(val ctx: Context) {
     private val http: OkHttpClient = shared(ctx).second
 
     suspend fun fetchText(url: String): String = fetchFeed(url, ifChanged = false)!!
+    // web.archive.org (CDX index and snapshots): never any stored cookie.
+    private suspend fun fetchArchive(url: String): String = fetchFeed(url, ifChanged = false, archive = true)!!
     // The identity every feed/page fetch presents (Settings > Fetching): a
     // browser user-agent preset plus optional clearance cookies for sites
     // behind bot protection. Provider API clients use their own auth.
     private suspend fun identity(): Pair<String, String> =
         org.blindrss.android.settings.FetchIdentity.userAgent(settings.feedUaPreset.first()) to settings.siteCookies()
-    private fun Request.Builder.identity(ua: String, cookies: String): Request.Builder {
-        header("User-Agent", ua); if (cookies.isNotBlank()) header("Cookie", cookies); return this
+    private fun Request.Builder.identity(url: String, ua: String, cookies: String, archive: Boolean = false): Request.Builder {
+        for ((k, v) in org.blindrss.android.settings.FetchIdentity.requestHeaders(url, ua, cookies, archive)) header(k, v); return this
     }
     // Revalidates against the HTTP cache (ETag / Last-Modified). ifChanged: null when the server answered 304.
-    private suspend fun fetchFeed(url: String, ifChanged: Boolean = true): String? = withContext(Dispatchers.IO) {
+    private suspend fun fetchFeed(url: String, ifChanged: Boolean = true, archive: Boolean = false): String? = withContext(Dispatchers.IO) {
         val (ua, cookies) = identity()
-        http.newCall(Request.Builder().url(url).identity(ua, cookies).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r ->
+        http.newCall(Request.Builder().url(url).identity(url, ua, cookies, archive).cacheControl(CacheControl.Builder().noCache().build()).build()).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url")
             if (ifChanged && r.networkResponse?.code == 304) null else r.body?.let { b -> decode(b.bytes(), b.contentType()?.charset()) } ?: "" }
     }
@@ -104,6 +106,8 @@ class Repository(val ctx: Context) {
         try { val parsed = if (MediaSites.listingKind(feed.url) != null) fetchListingFeed(feed.url) else {
                 val xml = fetchFeed(feed.url) ?: run { feeds.markSuccess(feed.id, System.currentTimeMillis(), ""); return@withContext 0 }
                 val p = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
+                // Feed lineage for archive recovery: addresses this document names as its own.
+                if (p != null) try { ArchiveRecovery.lineageUrls(xml, feed.url).takeIf { it.isNotEmpty() }?.let { rememberLineage(feed, it) } } catch (_: Exception) { }
                 // Not a feed after all: a listing page yt-dlp can enumerate
                 // (Vimeo/Dailymotion channel pages and the like).
                 if (p != null && (p.articles.isNotEmpty() || looksLikeFeed(xml))) p
@@ -181,7 +185,7 @@ class Repository(val ctx: Context) {
             applyRules(ArticleEntity(FeedParser.stableId(feed.url, p.guid), feed.id, p.title, p.url, p.content, p.description, p.date, p.author, mediaUrl = p.mediaUrl, mediaType = p.mediaType, chaptersUrl = p.chaptersUrl), rules)?.let { a ->
                 // Quiet insertion: years of history must not alert as brand-new
                 // episodes. Filter rules still ran first, delete rules included.
-                if (!recovered) a else a.copy(labels = (a.labels.split(",") + listOf("__archive", "__no_notify")).filter { it.isNotBlank() }.distinct().joinToString(",")) } }
+                if (!recovered) a else ArchiveRecovery.markRecovered(a) } }
         val rows = articles.insertAll(entities)
         return if (recovered) rows.count { it != -1L }
             else entities.zip(rows).count { (a, row) -> row != -1L && "__no_notify" !in a.labels.split(",") }
@@ -228,55 +232,91 @@ class Repository(val ctx: Context) {
         for (e in Takeout.feedEntries(zipBytes)) { try { if (feeds.byUrl(FeedDiscovery.normalizeInput(e.feedUrl)) == null && feeds.byUrl(e.feedUrl) == null) { addFeed(e.feedUrl, "YouTube", syncAfter = false); n++ } } catch (_: Exception) {} }
         return n }
     // Podcast archive: recover episodes from Wayback snapshots of this feed,
-    // into the ordinary feed. Bounded by a persisted snapshot cursor, so each
-    // scan continues where the last stopped instead of refetching the same
-    // oldest snapshots; a failed snapshot stops the batch without advancing
-    // past it, and the status (shown on the feed screen) says so.
-    suspend fun recoverArchive(feed: FeedEntity, automatic: Boolean = false): Int = withContext(Dispatchers.IO) {
-        var state = settings.archiveState(feed.id, feed.url); val now = System.currentTimeMillis()
-        if (automatic && !ArchiveRecovery.safeForAutomatic(feed.url)) {
-            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, complete = true, status = "Automatic archive recovery is skipped for this feed because its address looks private or tokenized. Recover podcast archive still works when you choose it."))
-            return@withContext 0 }
+    // into the ordinary feed, already read and quiet (ArchiveRecovery.markRecovered).
+    // Bounded by a persisted snapshot cursor per address, so each scan
+    // continues where the last stopped. A deliberate (manual) recovery scans
+    // the subscribed address, then its known earlier addresses (lineage)
+    // within one shared snapshot budget; an earlier address failing only
+    // records its status.
+    suspend fun recoverArchive(feed: FeedEntity): Int = withContext(Dispatchers.IO) {
+        var (added, used) = scanArchive(feed, feed.url, automatic = false, limit = 24)
+        for (address in settings.archiveLineage(feed.id, feed.url)) {
+            if (used >= 24) break
+            try { val (a, u) = scanArchive(feed, address, automatic = false, limit = 24 - used); added += a; used += u } catch (_: Exception) { }
+        }
+        added }
+    // One bounded scan of one address of a feed: (episodes added, snapshots read).
+    // Every web.archive.org request goes through fetchArchive (no cookies).
+    // Episode ids stay keyed to the subscribed address, so the same episode
+    // seen under an earlier address deduplicates.
+    private suspend fun scanArchive(feed: FeedEntity, address: String, automatic: Boolean, limit: Int): Pair<Int, Int> {
+        val lineage = address != feed.url
+        var state = settings.archiveState(feed.id, feed.url, address); val now = System.currentTimeMillis()
+        suspend fun save(st: SettingsStore.ArchiveState) {
+            settings.saveArchiveState(feed.id, feed.url, st, address)
+            // The feed screen shows the subscribed address's status; an earlier address reports there too.
+            if (lineage) settings.saveArchiveState(feed.id, feed.url, settings.archiveState(feed.id, feed.url).copy(status = "Earlier feed address: ${st.status}"))
+        }
+        if (automatic && !ArchiveRecovery.safeForAutomatic(address)) {
+            save(state.copy(lastScanAt = now, complete = true, status = "Automatic archive recovery is skipped for this feed because its address looks private or tokenized. Recover podcast archive still works when you choose it."))
+            return 0 to 0 }
         if (!automatic && state.complete) state = state.copy(cursor = "", complete = false) // a deliberate retry rescans
-        val cdx = try { fetchText(WaybackArchive.cdxUrl(feed.url)) } catch (e: Exception) {
-            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, status = "Archive recovery could not reach the Wayback Machine: ${e.message ?: e.javaClass.simpleName}. It will retry on a later refresh."))
-            if (automatic) return@withContext 0 else throw e }
-        if (!cdx.trimStart().startsWith("[")) { // an error page is not "no snapshots"
-            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, status = "Archive recovery got an unreadable snapshot index from the Wayback Machine. It will retry on a later refresh."))
-            if (automatic) return@withContext 0 else throw java.io.IOException("Unreadable Wayback snapshot index") }
-        val snapshots = WaybackArchive.snapshots(cdx)
+        val cdx = try { fetchArchive(WaybackArchive.cdxUrl(address)) } catch (e: Exception) {
+            save(state.copy(lastScanAt = now, status = "Archive recovery could not reach the Wayback Machine: ${e.message ?: e.javaClass.simpleName}. It will retry on a later refresh."))
+            if (automatic) return 0 to 0 else throw e }
+        // An error page or malformed index is a retryable failure, not "no snapshots".
+        val snapshots = try { WaybackArchive.snapshots(cdx) } catch (e: Exception) {
+            save(state.copy(lastScanAt = now, status = "Archive recovery got an unreadable snapshot index from the Wayback Machine. It will retry on a later refresh."))
+            if (automatic) return 0 to 0 else throw e }
         if (snapshots.isEmpty()) {
-            settings.saveArchiveState(feed.id, feed.url, state.copy(lastScanAt = now, complete = true, status = "Archive recovery found no Wayback snapshots of this feed."))
-            return@withContext 0 }
+            save(state.copy(lastScanAt = now, complete = true, status = "Archive recovery found no Wayback snapshots of this feed."))
+            return 0 to 0 }
         var added = 0; var cursor = state.cursor; var checked = 0; var failure: String? = null
-        for (snap in ArchiveRecovery.batch(snapshots, state.cursor, if (automatic) 6 else 24)) {
+        val found = mutableListOf<String>()
+        for (snap in ArchiveRecovery.batch(snapshots, state.cursor, limit)) {
             try {
-                val parsed = FeedParser.parse(fetchText(snap.url), feed.url)
-                val existing = articles.listByFeed(feed.id).map { ArchiveRecovery.Existing(it.id, it.url, it.mediaUrl) }
-                added += saveArticles(feed, ArchiveRecovery.newEpisodes(parsed.articles, existing) { FeedParser.stableId(feed.url, it.guid) }, recovered = true)
+                val xml = fetchArchive(snap.url)
+                // A snapshot that is not a feed is skipped, not retried forever.
+                val parsed = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
+                if (parsed != null) {
+                    found += ArchiveRecovery.lineageUrls(xml, address)
+                    val existing = articles.listByFeed(feed.id).map { ArchiveRecovery.Existing(it.id, it.url, it.mediaUrl) }
+                    added += saveArticles(feed, ArchiveRecovery.newEpisodes(parsed.articles, existing) { FeedParser.stableId(feed.url, it.guid) }, recovered = true)
+                }
                 cursor = snap.timestamp; checked++
             } catch (e: Exception) { failure = e.message ?: e.javaClass.simpleName; break }
         }
+        if (found.isNotEmpty()) rememberLineage(feed, found)
         val complete = failure == null && snapshots.none { it.timestamp > cursor }
         val total = state.recovered + added
         val status = when {
             failure != null -> "Archive recovery paused after $checked snapshots: $failure. Recovered $total episodes so far; it will retry on a later refresh."
             complete -> "Archive recovery complete. Recovered $total episodes from ${snapshots.size} Wayback snapshots."
             else -> "Archive recovery in progress. Recovered $total episodes so far; more snapshots remain and later refreshes continue automatically." }
-        settings.saveArchiveState(feed.id, feed.url, SettingsStore.ArchiveState(now, cursor, total, complete, status))
-        added }
-    // One due podcast per refresh, oldest scan first, so archive.org sees a
-    // polite bounded walk and a refresh never turns into a history crawl.
+        save(SettingsStore.ArchiveState(now, cursor, total, complete, status))
+        return added to checked
+    }
+    // Lineage addresses (itunes:new-feed-url, Atom rel=self) seen in a feed
+    // document or snapshot, merged into the feed's bounded, privacy-gated list.
+    private suspend fun rememberLineage(feed: FeedEntity, found: List<String>) {
+        val known = settings.archiveLineage(feed.id, feed.url)
+        val next = ArchiveRecovery.mergeLineage(feed.url, known, found)
+        if (next != known) settings.saveArchiveLineage(feed.id, feed.url, next)
+    }
+    // One due address per refresh (a podcast's subscribed address or one of
+    // its earlier ones), oldest scan first, so archive.org sees a polite
+    // bounded walk and a refresh never turns into a history crawl. Each
+    // address has its own cursor and finishes; finished ones rescan monthly.
     // Playable subscriptions only, hosted feeds included: recovered rows are
-    // local (no remote id), provider sync neither deletes nor re-alerts them.
+    // local (no remote id) and provider sync never adopts them.
     private suspend fun automaticArchiveRecovery() {
         try {
             val media = articles.mediaFeedIds().toHashSet(); val now = System.currentTimeMillis()
             val due = feeds.all().filter { it.id in media }
-                .map { it to settings.archiveState(it.id, it.url) }
-                .filter { ArchiveRecovery.due(it.second.lastScanAt, it.second.complete, now) }
-                .sortedBy { it.second.lastScanAt }
-            due.firstOrNull()?.let { recoverArchive(it.first, automatic = true) }
+                .flatMap { f -> (listOf(f.url) + settings.archiveLineage(f.id, f.url)).map { address -> Triple(f, address, settings.archiveState(f.id, f.url, address)) } }
+                .filter { ArchiveRecovery.due(it.third.lastScanAt, it.third.complete, now) }
+                .sortedBy { it.third.lastScanAt }
+            due.firstOrNull()?.let { (f, address, _) -> scanArchive(f, address, automatic = true, limit = 6) }
         } catch (_: Exception) { } // recovery must never fail a refresh
     }
     // YouTube account: access tokens are refreshed from the stored refresh
@@ -365,7 +405,7 @@ class Repository(val ctx: Context) {
     }
     private suspend fun fetchArticleHtml(url: String): String = withContext(Dispatchers.IO) {
         val (ua, cookies) = identity()
-        http.newCall(Request.Builder().url(url).identity(ua, cookies)
+        http.newCall(Request.Builder().url(url).identity(url, ua, cookies)
             .header("Accept", "text/html,application/xhtml+xml").build()).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
     }
@@ -378,7 +418,7 @@ class Repository(val ctx: Context) {
     // JSON APIs (Reddit, Lemmy) with the same identity as article pages.
     private suspend fun fetchJson(url: String): String = withContext(Dispatchers.IO) {
         val (ua, cookies) = identity()
-        http.newCall(Request.Builder().url(url).identity(ua, cookies)
+        http.newCall(Request.Builder().url(url).identity(url, ua, cookies)
             .header("Accept", "application/json").build()).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
     }
@@ -469,13 +509,15 @@ class Repository(val ctx: Context) {
         var added = 0; var quiet = 0
         // Local changes still waiting in the outbox win over server state until they are delivered.
         val pending = settings.outbox.first().mapNotNull { it.split("|").getOrNull(1) }.toHashSet()
+        val localRows = HashMap<Long, List<ArticleEntity>>(); val adopted = HashSet<String>()
         for (ra in p.fetchArticles()) {
             val feed = byRemote[ra.feedRemoteId] ?: continue
             val id = FeedParser.stableId(feed.url, ra.remoteId)
             if (id in deleted) continue
             // Known under this id, or fetched directly before this feed was synced: update state only.
-            val existing = articles.byId(id) ?: ra.url.takeIf { it.isNotEmpty() }?.let { articles.localByUrl(feed.id, it) }
-            if (existing != null) { if (existing.id !in pending) articles.setRemoteState(existing.id, ra.isRead, ra.isFavorite, ra.remoteId); continue }
+            // Adoption never takes a recovered __archive row or a shared show-page link (ArchiveRecovery.adoptionTarget).
+            val existing = articles.byId(id) ?: ArchiveRecovery.adoptionTarget(ra.url, ra.mediaUrl, localRows.getOrPut(feed.id) { articles.listByFeed(feed.id) }.filter { it.id !in adopted })
+            if (existing != null) { adopted += existing.id; if (existing.id !in pending) articles.setRemoteState(existing.id, ra.isRead, ra.isFavorite, ra.remoteId); continue }
             val a = applyRules(ArticleEntity(id, feed.id, ra.title, ra.url, ra.content, "", ra.date, ra.author, ra.isRead, ra.isFavorite, ra.mediaUrl, remoteId = ra.remoteId), rules) ?: continue
             if (articles.insertAll(listOf(a)).firstOrNull() != -1L) { added++; if (feed.muted || "__no_notify" in a.labels.split(",")) quiet++ }
         }

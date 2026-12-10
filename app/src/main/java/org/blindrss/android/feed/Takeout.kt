@@ -1,5 +1,6 @@
 package org.blindrss.android.feed
 import java.io.ByteArrayInputStream
+import org.blindrss.android.data.ArticleEntity
 import java.util.zip.ZipInputStream
 
 // YouTube Takeout import, mirroring the desktop importer (core/takeout.py)
@@ -101,13 +102,16 @@ object WaybackArchive {
     // CDX JSON rows (first row is the header) -> snapshots, oldest first.
     // Every distinct snapshot is returned; bounding a scan is the caller's
     // cursor decision, so a later scan can reach snapshots past the first page.
+    // A body that is not a readable JSON array (an error page, a truncated
+    // reply) throws: that is a retryable failure, never "no snapshots".
     fun snapshots(cdxJson: String): List<Snapshot> {
+        val unreadable = java.io.IOException("Unreadable Wayback snapshot index")
+        if (!cdxJson.trimStart().startsWith("[")) throw unreadable
+        val arr = try { org.json.JSONArray(cdxJson.trim()) } catch (_: Exception) { throw unreadable }
         val out = mutableListOf<Snapshot>()
-        try { val arr = org.json.JSONArray(cdxJson)
-            for (i in 1 until arr.length()) { val row = arr.optJSONArray(i) ?: continue
-                val ts = row.optString(0); val orig = row.optString(1)
-                if (ts.isNotBlank() && orig.isNotBlank()) out += Snapshot(ts, "https://web.archive.org/web/${ts}id_/$orig") }
-        } catch (_: Exception) { }
+        for (i in 1 until arr.length()) { val row = arr.optJSONArray(i) ?: continue
+            val ts = row.optString(0); val orig = row.optString(1)
+            if (ts.isNotBlank() && orig.isNotBlank()) out += Snapshot(ts, "https://web.archive.org/web/${ts}id_/$orig") }
         return out.sortedBy { it.timestamp }
     }
     fun snapshotUrls(cdxJson: String, limit: Int = 24): List<String> = snapshots(cdxJson).take(limit).map { it.url }
@@ -153,4 +157,61 @@ object ArchiveRecovery {
                 seenMedia.add(media) && seenIds.add(id)
         }
     }
+    // Recovered back catalog: inserted already read (it is history, not new
+    // episodes), quiet, and labelled __archive. insertAll ignores rows that
+    // already exist, so a later refresh or scan never flips them unread.
+    fun markRecovered(a: ArticleEntity): ArticleEntity =
+        a.copy(isRead = true, labels = (a.labels.split(",") + listOf("__archive", "__no_notify")).filter { it.isNotBlank() }.distinct().joinToString(","))
+    // Provider sync adopting a local row (fetched before the feed was synced):
+    // never a recovered __archive row; an exact enclosure match first; a link
+    // alone only when exactly one local row of the feed has it, since podcast
+    // feeds often link every episode to the show page. Two different
+    // enclosures under one link are different episodes.
+    fun adoptionTarget(link: String, media: String?, rows: List<ArticleEntity>): ArticleEntity? {
+        val local = rows.filter { it.remoteId == null }
+        fun archived(a: ArticleEntity) = "__archive" in a.labels.split(",")
+        val m = media?.takeIf { it.isNotBlank() }
+        if (m != null) local.firstOrNull { !archived(it) && it.mediaUrl == m }?.let { return it }
+        if (link.isEmpty()) return null
+        val only = local.filter { it.url == link }.singleOrNull() ?: return null
+        if (archived(only) || (m != null && !only.mediaUrl.isNullOrBlank() && only.mediaUrl != m)) return null
+        return only
+    }
+
+    // Feed lineage, as the desktop follows it (core/podcast_archive.py
+    // _feed_lineage_urls): itunes:new-feed-url and Atom rel="self" addresses a
+    // feed document names, other than the address it was read from. Earlier
+    // addresses carry older Wayback snapshots of the same show. Only public,
+    // untokenized addresses are kept (the same gate as automatic scans), and
+    // at most MAX_LINEAGE besides the subscribed address (desktop caps 12).
+    const val MAX_LINEAGE = 11
+    private val NEW_FEED_URL = Regex("<(?:[\\w.-]+:)?new-feed-url\\b[^>]*>\\s*(?:<!\\[CDATA\\[)?\\s*([^<\\s\\]]+)", RegexOption.IGNORE_CASE)
+    private val LINK_TAG = Regex("<(?:[\\w.-]+:)?link\\s[^>]*>", RegexOption.IGNORE_CASE)
+    private val REL = Regex("\\srel\\s*=\\s*[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+    private val HREF = Regex("\\shref\\s*=\\s*[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+    fun sameAddress(a: String, b: String) = a.trim().trimEnd('/').equals(b.trim().trimEnd('/'), ignoreCase = true)
+    fun lineageUrls(xml: String, source: String): List<String> {
+        val found = mutableListOf<String>()
+        fun add(raw: String) {
+            val u = raw.trim().replace("&amp;", "&"); if (u.isEmpty()) return
+            val abs = try { java.net.URI(source).resolve(u).toString() } catch (_: Exception) { u }
+            if (!sameAddress(abs, source) && safeForAutomatic(abs) && found.none { sameAddress(it, abs) }) found += abs
+        }
+        NEW_FEED_URL.findAll(xml).forEach { add(it.groupValues[1]) }
+        LINK_TAG.findAll(xml).forEach { tag ->
+            if (REL.find(tag.value)?.groupValues?.get(1)?.trim()?.lowercase() == "self") HREF.find(tag.value)?.let { add(it.groupValues[1]) } }
+        return found
+    }
+    // Known lineage plus newly found addresses: deduplicated, never the
+    // subscribed address itself, privacy-gated, bounded.
+    fun mergeLineage(current: String, known: List<String>, found: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        for (u in known + found) if (out.size < MAX_LINEAGE && safeForAutomatic(u) && !sameAddress(u, current) && out.none { sameAddress(it, u) }) out += u
+        return out
+    }
+    // Persisted scan state key per address: the subscribed address keeps the
+    // original key; each lineage address gets its own cursor under a hash.
+    fun addressHash(url: String) = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+    fun stateKey(feedId: Long, feedUrl: String, address: String): String =
+        if (address == feedUrl) "archive_$feedId" else "archive_${feedId}_${addressHash(address)}"
 }

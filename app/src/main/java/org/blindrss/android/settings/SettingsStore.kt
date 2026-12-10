@@ -84,16 +84,27 @@ class SettingsStore(private val ctx: Context) {
     // and checked against a hash of the feed address, so a moved or reused
     // feed never inherits another show's cursor. No Room schema change.
     data class ArchiveState(val lastScanAt: Long = 0L, val cursor: String = "", val recovered: Int = 0, val complete: Boolean = false, val status: String = "")
-    private fun archiveHash(url: String) = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+    // Earlier addresses of the same feed (lineage) each keep their own state
+    // under ArchiveRecovery.stateKey; the subscribed address keeps archive_<id>.
+    private fun archiveHash(url: String) = org.blindrss.android.feed.ArchiveRecovery.addressHash(url)
     private fun parseArchive(raw: String?, url: String): ArchiveState {
         val parts = (raw ?: "").split("|", limit = 6)
         if (parts.size < 6 || parts[0] != archiveHash(url)) return ArchiveState()
         return ArchiveState(parts[1].toLongOrNull() ?: 0L, parts[2], parts[3].toIntOrNull() ?: 0, parts[4] == "1", parts[5])
     }
-    suspend fun archiveState(feedId: Long, url: String): ArchiveState = parseArchive(ctx.ds.data.first()[stringPreferencesKey("archive_$feedId")], url)
+    private fun archiveKey(feedId: Long, url: String, address: String) = stringPreferencesKey(org.blindrss.android.feed.ArchiveRecovery.stateKey(feedId, url, address))
+    suspend fun archiveState(feedId: Long, url: String, address: String = url): ArchiveState = parseArchive(ctx.ds.data.first()[archiveKey(feedId, url, address)], address)
     fun archiveStateFlow(feedId: Long, url: String): Flow<ArchiveState> = ctx.ds.data.map { parseArchive(it[stringPreferencesKey("archive_$feedId")], url) }
-    suspend fun saveArchiveState(feedId: Long, url: String, st: ArchiveState) { ctx.ds.edit {
-        it[stringPreferencesKey("archive_$feedId")] = listOf(archiveHash(url), st.lastScanAt.toString(), st.cursor, st.recovered.toString(), if (st.complete) "1" else "0", st.status.replace("|", "/")).joinToString("|") } }
+    suspend fun saveArchiveState(feedId: Long, url: String, st: ArchiveState, address: String = url) { ctx.ds.edit {
+        it[archiveKey(feedId, url, address)] = listOf(archiveHash(address), st.lastScanAt.toString(), st.cursor, st.recovered.toString(), if (st.complete) "1" else "0", st.status.replace("|", "/")).joinToString("|") } }
+    // Lineage addresses found for a feed, checked against the feed address
+    // hash like the scan state, so a reused feed id inherits nothing.
+    suspend fun archiveLineage(feedId: Long, url: String): List<String> {
+        val parts = (ctx.ds.data.first()[stringPreferencesKey("archive_lineage_$feedId")] ?: "").split("\n")
+        return if (parts.size < 2 || parts[0] != archiveHash(url)) emptyList() else parts.drop(1).filter { it.isNotBlank() }
+    }
+    suspend fun saveArchiveLineage(feedId: Long, url: String, lineage: List<String>) { ctx.ds.edit {
+        it[stringPreferencesKey("archive_lineage_$feedId")] = (listOf(archiveHash(url)) + lineage).joinToString("\n") } }
     suspend fun setSpeed(v: Float) { ctx.ds.edit { it[PLAYBACK_SPEED] = v } }
     // User-configurable seek step in milliseconds (the Back/Forward buttons
     // and headset seek buttons); the fixed 60-second step is separate.
