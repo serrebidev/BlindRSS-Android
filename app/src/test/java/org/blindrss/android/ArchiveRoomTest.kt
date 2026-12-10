@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import org.blindrss.android.data.AppDatabase
 import org.blindrss.android.data.ArticleEntity
 import org.blindrss.android.data.DeletedArticleEntity
+import org.blindrss.android.settings.SettingsStore
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -165,5 +166,55 @@ class ArchiveRoomTest {
             assertTrue(misc.deletedIds().contains("gone-1"))
             assertNotNull(misc.deletedById("gone-1"))
         }
+    }
+
+    // Issue #6 residual (b): trashing a recovered episode and restoring it
+    // must preserve its __archive/__no_notify labels, hence its exemption
+    // from retention and per-feed trim. The tombstone table has no labels
+    // column, so labels ride in the DataStore sidecar keyed by article id.
+    @Test fun trashAndRestorePreservesArchiveLabelsAndRetentionExemption() {
+        runBlocking {
+            val repo = org.blindrss.android.data.Repository(RuntimeEnvironment.getApplication())
+            val recovered = article("trash-arch", date = 100L, isRead = true, labels = "__archive,__no_notify,listened")
+                .copy(mediaUrl = "https://example.com/trash-arch.mp3", mediaType = "audio/mpeg", content = "body")
+            val ordinary = article("trash-plain", date = 100L, labels = "someday")
+            repo.articles.insertAll(listOf(recovered, ordinary))
+            repo.deleteArticle(recovered)
+            repo.deleteArticle(ordinary)
+            assertNull(repo.articles.byId("trash-arch"))
+            assertNull(repo.articles.byId("trash-plain"))
+            assertEquals("__archive,__no_notify,listened", repo.settings.deletedLabels("trash-arch"))
+            repo.restoreDeleted("trash-arch")
+            repo.restoreDeleted("trash-plain")
+            val back = repo.articles.byId("trash-arch")
+            assertNotNull(back)
+            assertEquals("__archive,__no_notify,listened", back!!.labels)
+            assertEquals("", repo.settings.deletedLabels("trash-arch")) // consumed by the restore
+            assertEquals("someday", repo.articles.byId("trash-plain")!!.labels)
+            // The retention and trim exemptions key off __archive, so they
+            // must still hold for the restored row (and only that row).
+            repo.articles.deleteOlderThan(1_000_000L)
+            assertNotNull(repo.articles.byId("trash-arch"))
+            assertNull(repo.articles.byId("trash-plain"))
+            repo.articles.trimFeed(1L, 0)
+            assertNotNull(repo.articles.byId("trash-arch"))
+        }
+    }
+
+    @Test fun purgeClearsSavedTrashLabelsAndEncodingRoundTrips() {
+        runBlocking {
+            val repo = org.blindrss.android.data.Repository(RuntimeEnvironment.getApplication())
+            val row = article("trash-purge", date = 5L, labels = "__archive,__no_notify")
+            repo.articles.insertAll(listOf(row))
+            repo.deleteArticle(row)
+            assertEquals("__archive,__no_notify", repo.settings.deletedLabels("trash-purge"))
+            repo.purgeDeletedArticle("trash-purge")
+            assertEquals("", repo.settings.deletedLabels("trash-purge"))
+            assertNull(repo.misc.deletedById("trash-purge"))
+        }
+        // Separator characters in an id or a label must not corrupt the entry.
+        val id = "id\twith\ttabs\\and\nnewline"; val labels = "a,b\tc\\d\ne"
+        assertEquals(id to labels, SettingsStore.decodeDeletedLabels(SettingsStore.encodeDeletedLabels(id, labels)))
+        assertNull(SettingsStore.decodeDeletedLabels("no-separator"))
     }
 }

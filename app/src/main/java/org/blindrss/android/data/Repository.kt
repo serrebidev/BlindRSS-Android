@@ -145,7 +145,7 @@ class Repository(val ctx: Context) {
         val incoming = parsed.map { Keyed(FeedParser.stableId(newUrl, it.guid), it.url, it.mediaUrl) }
         for ((from, to) in rekeyPlan(articles.byFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) {
             articles.rekey(from, to); misc.rekeyDownload(from, to); misc.rekeyPlayback(from, to); misc.rekeyChapters(from, to) }
-        for ((from, to) in rekeyPlan(misc.deletedByFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) misc.rekeyDeleted(from, to)
+        for ((from, to) in rekeyPlan(misc.deletedByFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) { misc.rekeyDeleted(from, to); settings.moveDeletedLabels(from, to) }
     }
     data class RefreshResult(val newArticles: Int, val toNotify: Int, val failedFeeds: Int, val localFeeds: Int, val providerError: String?, val nothingWorked: Boolean)
     // One refresh for the Refresh button and the background worker: local feeds 8 at a time, then the provider.
@@ -219,11 +219,15 @@ class Repository(val ctx: Context) {
         val a = articles.byId(row.id) ?: row // list rows carry no content; the trash copy needs it
         when (settings.deleteBehaviour.first()) {
             "MOVE" -> articles.setFolder(a.id, settings.deleteMoveTarget.first().ifBlank { "Uncategorized" })
-            "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); articles.deleteById(a.id) }
-            else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); articles.deleteById(a.id) }
+            "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id) }
+            else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id) }
         }
     }
-    suspend fun restoreDeleted(id: String) { val d = misc.deletedById(id) ?: return; articles.insertAll(listOf(ArticleEntity(d.id, d.feedId, d.title, d.url, d.content, d.description, d.date, d.author, d.isRead, d.isFavorite, d.mediaUrl, d.mediaType))); misc.purgeDeleted(id) }
+    // Restoring also restores the labels saved beside the tombstone, so a
+    // recovered episode comes back quiet and retention-exempt, not ordinary.
+    suspend fun restoreDeleted(id: String) { val d = misc.deletedById(id) ?: return; val labels = settings.deletedLabels(id); articles.insertAll(listOf(ArticleEntity(d.id, d.feedId, d.title, d.url, d.content, d.description, d.date, d.author, d.isRead, d.isFavorite, d.mediaUrl, d.mediaType, labels = labels))); misc.purgeDeleted(id); settings.clearDeletedLabels(id) }
+    suspend fun purgeDeletedArticle(id: String) { misc.purgeDeleted(id); settings.clearDeletedLabels(id) }
+    suspend fun purgeAllDeletedArticles() { misc.purgeAllDeleted(); settings.clearAllDeletedLabels() }
     suspend fun importOpml(xml: String): Int { var n = 0; for (e in Opml.parse(xml)) { try { addFeed(e.xmlUrl, e.category, syncAfter = false); n++ } catch (_: Exception) {} }
         if (n > 0) try { syncProvider() } catch (_: Exception) {}; return n }
     // YouTube Takeout ZIP: subscriptions, playlists and watched channels
@@ -306,6 +310,29 @@ class Repository(val ctx: Context) {
         val known = settings.archiveLineage(feed.id, feed.url)
         val next = ArchiveRecovery.mergeLineage(feed.url, known, found)
         if (next != known) settings.saveArchiveLineage(feed.id, feed.url, next)
+    }
+    // Hosted feeds are never refreshed directly: refreshAll's local path
+    // skips remoteId feeds and syncWith only sees provider articles, so a
+    // hosted podcast's live document named no lineage and earlier addresses
+    // surfaced only if a Wayback snapshot happened to name them. Fetch each
+    // playable hosted feed's own document once per sync: conditional (a 304
+    // learns nothing), cookie-free (archive=true sends the user agent only,
+    // as the desktop hosted path does), persisted through the same
+    // rememberLineage merge, and gated by hostedLineageUrls (the unchanged
+    // automatic-scan privacy gate on both the subscribed address and every
+    // address the document names). A failure is swallowed per feed: lineage
+    // learning must never fail a sync.
+    private suspend fun learnHostedLineage(hosted: List<FeedEntity>) {
+        try {
+            val media = articles.mediaFeedIds().toHashSet()
+            for (feed in hosted) {
+                if (feed.id !in media || MediaSites.listingKind(feed.url) != null) continue
+                try {
+                    val xml = fetchFeed(feed.url, ifChanged = true, archive = true) ?: continue
+                    ArchiveRecovery.hostedLineageUrls(xml, feed.url).takeIf { it.isNotEmpty() }?.let { rememberLineage(feed, it) }
+                } catch (_: Exception) { }
+            }
+        } catch (_: Exception) { }
     }
     // One due address per refresh (a podcast's subscribed address or one of
     // its earlier ones), oldest scan first, so archive.org sees a polite
@@ -532,6 +559,7 @@ class Repository(val ctx: Context) {
         }
         // Items read elsewhere drop out of the server's unread list; mirror that here.
         p.unreadIds()?.let { unread -> articles.unreadRemote().filter { it.feedId in owned && it.remoteId !in unread && it.id !in pending }.map { it.id }.chunked(500).forEach { articles.markRead(it) } }
+        learnHostedLineage(byRemote.values.toList())
         p.nextCursor?.let { settings.setMinifluxCursor(it) }
         return Triple(remoteFeeds.size, added, quiet)
     }

@@ -154,6 +154,30 @@ class ArchiveRecoveryTest {
         assertTrue(ArchiveRecovery.lineageUrls("<link rel=\"alternate\" href=\"https://x.example/\"/>", "https://cur.example/feed.xml").isEmpty())
     }
 
+    @Test fun hostedSyncLearnsLineageOnlyThroughAutomaticGate() {
+        // The document provider sync never sees locally: it names its new
+        // address and (Atom) its own earlier address.
+        val rss = """<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+            <atom:link href="https://old.example/feed.xml" rel="self" type="application/rss+xml"/>
+            <itunes:new-feed-url>https://new.example/feed.xml</itunes:new-feed-url></channel></rss>"""
+        // A public subscribed address: hosted sync learns both, exactly as
+        // a local refresh would.
+        assertEquals(
+            listOf("https://new.example/feed.xml", "https://old.example/feed.xml"),
+            ArchiveRecovery.hostedLineageUrls(rss, "https://cur.example/feed.xml"))
+        // A tokenized, private or credentialed subscribed address learns
+        // nothing on a schedule, even though the document names public
+        // earlier addresses (the privacy gate is unchanged).
+        assertTrue(ArchiveRecovery.hostedLineageUrls(rss, "https://cur.example/feed.xml?token=abc").isEmpty())
+        assertTrue(ArchiveRecovery.hostedLineageUrls(rss, "https://cur.example/feed.xml?api_key=abc").isEmpty())
+        assertTrue(ArchiveRecovery.hostedLineageUrls(rss, "https://user:pass@cur.example/feed.xml").isEmpty())
+        assertTrue(ArchiveRecovery.hostedLineageUrls(rss, "https://192.168.1.5/feed.xml").isEmpty())
+        assertTrue(ArchiveRecovery.hostedLineageUrls(rss, "https://podcast.local/feed.xml").isEmpty())
+        // And a tokenized target named by a public document is still gated.
+        val tokenTarget = "<itunes:new-feed-url>https://new.example/feed.xml?token=x</itunes:new-feed-url>"
+        assertTrue(ArchiveRecovery.hostedLineageUrls(tokenTarget, "https://cur.example/feed.xml").isEmpty())
+    }
+
     @Test fun lineageMergeDedupesGatesAndBounds() {
         val cur = "https://cur.example/feed.xml"
         val merged = ArchiveRecovery.mergeLineage(cur, listOf("https://a.example/f"), listOf("https://A.example/f/", cur, "https://b.example/f", "https://t.example/f?api_key=1", "https://u:p@c.example/f"))

@@ -103,8 +103,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleFavorite(a: ArticleEntity) { viewModelScope.launch { try { repo.articles.setFavorite(a.id, !a.isFavorite); repo.pushFavorite(a, !a.isFavorite); announce(if (!a.isFavorite) "Favorited: ${a.title}" else "Removed favorite: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not change favorite for ${a.title}") } } }
     fun deleteArticle(a: ArticleEntity) { viewModelScope.launch { try { repo.deleteArticle(a); announce("Deleted: ${a.title}. Available in Deleted Articles.") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not delete ${a.title}: ${e.message}") } } }
     fun restoreDeleted(id: String) { viewModelScope.launch { repo.restoreDeleted(id); announce("Article restored") } }
-    fun purgeDeleted(id: String) { viewModelScope.launch { repo.misc.purgeDeleted(id); announce("Article permanently deleted") } }
-    fun purgeAllDeleted() { viewModelScope.launch { repo.misc.purgeAllDeleted(); announce("All deleted articles purged") } }
+    fun purgeDeleted(id: String) { viewModelScope.launch { repo.purgeDeletedArticle(id); announce("Article permanently deleted") } }
+    fun purgeAllDeleted() { viewModelScope.launch { repo.purgeAllDeletedArticles(); announce("All deleted articles purged") } }
     fun markAllRead() { viewModelScope.launch { repo.markAllRead(); announce("All articles marked read") } }
     fun markFeedRead(f: FeedEntity) { viewModelScope.launch { repo.markFeedRead(f); announce("Marked all read in ${f.title}") } }
     fun importOpml(xml: String) { viewModelScope.launch { val n = repo.importOpml(xml); announce("Imported $n feeds from OPML") } }

@@ -40,6 +40,27 @@ class SettingsStore(private val ctx: Context) {
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val SYNC_INTERVAL_MIN = intPreferencesKey("sync_interval_min")
         val NOTIFY_NEW = booleanPreferencesKey("notify_new")
+        // One trashed article's labels as a single set entry: escaped id,
+        // a real tab, escaped labels. Escaping keeps tabs, newlines and
+        // backslashes inside either field from corrupting the entry.
+        fun encodeDeletedLabels(id: String, labels: String): String {
+            fun esc(s: String) = buildString { for (c in s) when (c) { '\\' -> append("\\\\"); '\t' -> append("\\t"); '\n' -> append("\\n"); '\r' -> append("\\r"); else -> append(c) } }
+            return esc(id) + "\t" + esc(labels)
+        }
+        fun decodeDeletedLabels(entry: String): Pair<String, String>? {
+            val id = StringBuilder(); val labels = StringBuilder(); var inLabels = false; var i = 0
+            while (i < entry.length) {
+                val c = entry[i]
+                if (c == '\\' && i + 1 < entry.length) {
+                    val out = if (inLabels) labels else id
+                    when (entry[i + 1]) { 't' -> out.append('\t'); 'n' -> out.append('\n'); 'r' -> out.append('\r'); else -> out.append(entry[i + 1]) }
+                    i += 2; continue
+                }
+                if (c == '\t' && !inLabels) { inLabels = true; i++; continue }
+                (if (inLabels) labels else id).append(c); i++
+            }
+            return if (inLabels) id.toString() to labels.toString() else null
+        }
     }
     val provider: Flow<ProviderType> = ctx.ds.data.map { runCatching { ProviderType.valueOf(it[PROVIDER] ?: "LOCAL") }.getOrDefault(ProviderType.LOCAL) }
     val serverUrl: Flow<String> = ctx.ds.data.map { it[SERVER_URL] ?: "" }
@@ -105,6 +126,25 @@ class SettingsStore(private val ctx: Context) {
     }
     suspend fun saveArchiveLineage(feedId: Long, url: String, lineage: List<String>) { ctx.ds.edit {
         it[stringPreferencesKey("archive_lineage_$feedId")] = (listOf(archiveHash(url)) + lineage).joinToString("\n") } }
+    // Labels of trashed articles. The tombstone table has no labels column,
+    // so the labels live beside it here, keyed by article id: trashing a
+    // recovered episode and restoring it must bring back __archive and
+    // __no_notify (and any listener labels), or the restored row quietly
+    // loses its retention exemption and becomes an ordinary unread row.
+    private val DELETED_LABELS = stringSetPreferencesKey("deleted_article_labels")
+    suspend fun saveDeletedLabels(id: String, labels: String) { ctx.ds.edit { p ->
+        val kept = (p[DELETED_LABELS] ?: emptySet()).filter { decodeDeletedLabels(it)?.first != id }.toMutableSet()
+        if (labels.isNotBlank()) kept += encodeDeletedLabels(id, labels)
+        p[DELETED_LABELS] = kept } }
+    suspend fun deletedLabels(id: String): String =
+        ctx.ds.data.first()[DELETED_LABELS]?.firstNotNullOfOrNull { decodeDeletedLabels(it)?.takeIf { d -> d.first == id }?.second } ?: ""
+    suspend fun clearDeletedLabels(id: String) { ctx.ds.edit { p ->
+        p[DELETED_LABELS] = (p[DELETED_LABELS] ?: emptySet()).filter { decodeDeletedLabels(it)?.first != id }.toSet() } }
+    suspend fun clearAllDeletedLabels() { ctx.ds.edit { it.remove(DELETED_LABELS) } }
+    suspend fun moveDeletedLabels(from: String, to: String) {
+        if (from == to) return
+        val labels = deletedLabels(from); if (labels.isBlank()) return
+        clearDeletedLabels(from); saveDeletedLabels(to, labels) }
     suspend fun setSpeed(v: Float) { ctx.ds.edit { it[PLAYBACK_SPEED] = v } }
     // User-configurable seek step in milliseconds (the Back/Forward buttons
     // and headset seek buttons); the fixed 60-second step is separate.
