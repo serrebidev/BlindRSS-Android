@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import org.blindrss.android.R
 import org.blindrss.android.data.*
 import org.blindrss.android.feed.FullText
+import org.blindrss.android.feed.StructuredArticle
 import org.blindrss.android.settings.ProviderType
 import org.blindrss.android.settings.SettingsStore
 import java.io.File
@@ -300,25 +301,45 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val rQuotes by vm.repo.settings.readerQuotes.collectAsState(false)
                 val rLinks by vm.repo.settings.readerLinkTargets.collectAsState(false)
                 val rAlt by vm.repo.settings.readerImageAlt.collectAsState(false)
-                val blocks = remember(bodyHtml, rBullets, rQuotes, rLinks, rAlt) { org.blindrss.android.feed.FullText.blocksStyled(bodyHtml,
-                    org.blindrss.android.feed.FullText.Presentation(rBullets, rQuotes, rLinks, rAlt)) }
+                val rStructured by vm.repo.settings.readerStructured.collectAsState(true)
+                val presentation = remember(rBullets, rQuotes, rLinks, rAlt) { FullText.Presentation(rBullets, rQuotes, rLinks, rAlt) }
+                // Structured parse off the main thread. null state = still
+                // parsing; a null parts list = fell back to the plain reader.
+                val structuredState by produceState<StructuredParse?>(null, bodyHtml, a.url, rStructured, presentation) {
+                    value = if (!rStructured) StructuredParse(null)
+                        else StructuredParse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { StructuredArticle.parse(bodyHtml, a.url, presentation) })
+                }
+                val structuredParts = structuredState?.parts?.takeIf { it.isNotEmpty() }
+                val useStructured = rStructured && structuredParts != null
+                val wantPlain = !useStructured && structuredState != null
+                val blocks = remember(bodyHtml, presentation, wantPlain) { if (!wantPlain) emptyList() else FullText.blocksStyled(bodyHtml, presentation) }
+                val rowCount = if (useStructured) structuredParts!!.size else blocks.size
                 // Reading position, the desktop status bar's "Line X of Y" as
                 // an Android readout: the three fixed rows (title, buttons,
-                // fetch) precede the paragraph blocks in the list.
+                // fetch) precede the body rows in the list. The unit is the
+                // structured row (a whole table is one row) in structured
+                // mode, the paragraph block in plain mode.
                 val listState = androidx.compose.foundation.lazy.rememberLazyListState()
                 val firstVisible by remember { derivedStateOf { listState.firstVisibleItemIndex } }
-                val readingPos = (firstVisible - 2).coerceIn(1, maxOf(1, blocks.size))
+                val readingPos = (firstVisible - 2).coerceIn(1, maxOf(1, rowCount))
                 LazyColumn(state = listState) {
-                    item { Text(a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (blocks.size > 1) Text(stringResource(R.string.reading_position, readingPos, blocks.size), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: paragraph $readingPos of ${blocks.size}" }) }
+                    item { Text(a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (rowCount > 1) Text(if (useStructured) stringResource(R.string.reading_position_part, readingPos, rowCount) else stringResource(R.string.reading_position, readingPos, rowCount), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: ${if (useStructured) "part" else "paragraph"} $readingPos of $rowCount" }) }
                     item { Row { Button(onClick = { vm.toggleFavorite(a) }, Modifier.semantics { contentDescription = if (a.isFavorite) "Remove favorite" else "Add favorite" }) { Text(if (a.isFavorite) stringResource(R.string.unfavorite) else stringResource(R.string.favorite)) }; Spacer(Modifier.width(8.dp)); Button(onClick = { vm.setRead(a, !a.isRead) }, Modifier.semantics { contentDescription = if (a.isRead) ctx.getString(R.string.mark_unread) else ctx.getString(R.string.mark_read) }) { Text(if (a.isRead) stringResource(R.string.mark_unread) else stringResource(R.string.mark_read)) }; if (a.mediaUrl != null) { Spacer(Modifier.width(8.dp)); Button(onClick = { vm.play(a); nav.navigate("player") }, Modifier.semantics { contentDescription = "Play media" }) { Text(stringResource(R.string.play)) } } } }
                     item { Button(onClick = { loadingFull = true; vm.loadFullText(a) { t -> if (t != null) fullText = t; loadingFull = false } }, Modifier.semantics { contentDescription = "Fetch full article text" }) { Text(if (loadingFull) "Fetching full text..." else if (fullText != null) "Full text shown. Fetch again" else stringResource(R.string.fetch_full_text)) } }
-                    // Each paragraph is its own TalkBack stop with its real text.
-                    // Do NOT set contentDescription here: it would replace the
-                    // paragraph text TalkBack reads (the old "Article body" bug).
-                    if (blocks.isEmpty()) {
+                    // Each row is its own TalkBack stop with its real text.
+                    // Do NOT set contentDescription here (outside the spoken
+                    // table-cell fallback): it would replace the text TalkBack
+                    // reads (the old "Article body" bug).
+                    if (useStructured) {
+                        val sp = structuredParts!!
+                        items(sp.size, key = { it }) { i -> StructuredPart(sp[i], presentation) }
+                    } else if (rStructured && structuredState == null) {
+                        if (bodyHtml.isNotBlank()) item { Text("Preparing article", style = MaterialTheme.typography.bodyLarge) }
+                    } else if (blocks.isEmpty()) {
                         item { Text("No article text available. Use Open externally to read in your browser.", style = MaterialTheme.typography.bodyLarge) }
                     } else {
-                        items(blocks) { b ->
+                        items(blocks.size, key = { it }) { i ->
+                            val b = blocks[i]
                             if (b.heading) Text(b.text, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() })
                             else Text(b.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(bottom = 10.dp))
                         }
