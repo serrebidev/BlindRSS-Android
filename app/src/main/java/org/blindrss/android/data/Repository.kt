@@ -479,20 +479,77 @@ class Repository(val ctx: Context) {
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
     }
     // yt-dlp is blocking; its info JSON plus the subtitle track become the article.
+    // Caption candidates are tried in ranked order for the real interface
+    // locale; a failed track falls through to the next. Caption fetches are
+    // cookie-free, host-checked and size-bounded (the URL is remote JSON).
     private suspend fun youtubeArticleHtml(pageUrl: String): String = withContext(Dispatchers.IO) {
         val info = org.blindrss.android.playback.Ytdl.infoJsonBlocking(ctx, pageUrl)
-        val lines = YoutubeText.subtitleUrl(info)?.let { sub ->
-            try { YoutubeText.transcriptLines(fetchJson(sub)) } catch (_: Exception) { emptyList() } }
-            ?: emptyList()
+        val locale = try { ctx.resources.configuration.locales[0]?.toLanguageTag() ?: "" } catch (_: Exception) { "" }
+            .ifBlank { java.util.Locale.getDefault().toLanguageTag() }
+        var lines: List<Pair<Long, String>> = emptyList()
+        for (cand in YoutubeText.subtitleCandidates(info, locale).take(6)) {
+            if (!YoutubeText.captionUrlAllowed(cand.url)) continue
+            val body = try { fetchBoundedNoCookies(cand.url, 2_000_000) } catch (_: Exception) { null } ?: continue
+            lines = if (cand.ext == "vtt") YoutubeText.transcriptLinesVtt(body)
+                else YoutubeText.transcriptLines(body).ifEmpty { YoutubeText.transcriptLinesVtt(body) }
+            if (lines.isNotEmpty()) break
+        }
         YoutubeText.buildHtml(info, lines)
     }
+    // Cookie-free bounded GET (caption tracks, chapter JSON): only a
+    // User-Agent, http/https only, body capped at [maxBytes].
+    private suspend fun fetchBoundedNoCookies(url: String, maxBytes: Int): String? = withContext(Dispatchers.IO) {
+        val u = try { java.net.URI(url) } catch (_: Exception) { return@withContext null }
+        if (u.scheme !in listOf("https", "http") || u.host.isNullOrBlank()) return@withContext null
+        val ua = identity().first
+        http.newCall(Request.Builder().url(url).header("User-Agent", ua).header("Accept", "application/json, text/vtt, */*;q=0.1").build()).execute().use { r ->
+            if (!r.isSuccessful) null else r.body?.byteStream()?.use { input ->
+                val buf = java.io.ByteArrayOutputStream(); val chunk = ByteArray(8192); var total = 0
+                while (true) { val n = input.read(chunk); if (n < 0) break; total += n; if (total > maxBytes) return@use null; buf.write(chunk, 0, n) }
+                buf.toString("UTF-8")
+            }
+        }
+    }
+    // Chapter sources in order: linked Podcasting 2.0 JSON (cookie-free,
+    // bounded), YouTube info chapters (light yt-dlp call), then embedded
+    // ID3/MP4 chapters (downloaded file first, else bounded ranged reads).
+    // The winning source and check time persist in ChapterStore: fresh rows
+    // are kept 15 minutes; a "none" result is retried after 7 days or when
+    // the source changes, instead of refetching on every play.
     suspend fun ensureChapters(a: ArticleEntity): List<ChapterEntity> {
-        val existing = misc.chapters(a.id); if (existing.isNotEmpty()) return existing
-        val url = a.chaptersUrl ?: return emptyList()
-        return try { val parsed = PodcastChapters.parse(fetchText(url))
-            val rows = parsed.map { ChapterEntity(articleId = a.id, startMs = it.first, title = it.second) }
-            misc.deleteChapters(a.id); if (rows.isNotEmpty()) misc.insertChapters(rows); rows
-        } catch (_: Exception) { emptyList() }
+        val existing = misc.chapters(a.id)
+        val sourceKey = a.chaptersUrl ?: a.mediaUrl ?: a.url
+        val meta = org.blindrss.android.playback.ChapterStore.load(ctx, a.id)
+        val now = System.currentTimeMillis()
+        if (!org.blindrss.android.playback.ChapterFreshness.shouldLoad(existing.isNotEmpty(), meta?.source, meta?.sourceKey, meta?.checkedAtMs ?: 0L, sourceKey, now)) return existing
+        var pairs: List<Pair<Long, String>> = emptyList(); var source = "none"
+        val linked = a.chaptersUrl
+        if (linked != null && pairs.isEmpty()) {
+            val body = try { fetchBoundedNoCookies(linked, 1_000_000) } catch (_: Exception) { null }
+            if (body != null) { val parsed = PodcastChapterJson.parse(body); if (parsed.isNotEmpty()) { pairs = parsed; source = "linked" } }
+        }
+        if (pairs.isEmpty() && YoutubeText.isVideoUrl(a.url) && org.blindrss.android.playback.Ytdl.supported()) {
+            try { val info = withContext(Dispatchers.IO) { org.blindrss.android.playback.Ytdl.chaptersInfoJsonBlocking(ctx, a.url) }
+                val parsed = YoutubeText.chapters(info); if (parsed.isNotEmpty()) { pairs = parsed; source = "youtube" } } catch (_: Exception) {}
+        }
+        if (pairs.isEmpty()) {
+            val local = misc.download(a.id)?.filePath?.let { java.io.File(it) }?.takeIf { it.exists() }
+            val parsed = withContext(Dispatchers.IO) {
+                when {
+                    local != null -> EmbeddedChapters.chaptersFromLocalFile(local, EmbeddedChapters.isMp4(local.path, a.mediaType))
+                    a.mediaUrl != null && Id3Notes.isMp3(a.mediaUrl, a.mediaType) -> EmbeddedChapters.fetchId3Chapters(http, a.mediaUrl, identity().first)
+                    a.mediaUrl != null && EmbeddedChapters.isMp4(a.mediaUrl, a.mediaType) -> EmbeddedChapters.fetchMp4Chapters(http, a.mediaUrl, identity().first)
+                    else -> emptyList()
+                }
+            }
+            if (parsed.isNotEmpty()) { pairs = parsed; source = "embedded" }
+        }
+        pairs = org.blindrss.android.playback.ChapterLogic.normalize(pairs)
+        org.blindrss.android.playback.ChapterStore.save(ctx, a.id, source, sourceKey, now)
+        if (pairs.isEmpty()) return existing
+        val rows = org.blindrss.android.playback.ChapterFreshness.toEntities(a.id, pairs)
+        misc.deleteChapters(a.id); misc.insertChapters(rows)
+        return rows
     }
 
     suspend fun buildProvider(): SyncProvider? {

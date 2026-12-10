@@ -69,6 +69,18 @@ object Ytdl {
         return out
     }
 
+    // Light info for player chapters: no comments, far cheaper than the
+    // reader's full info call. Raises IOException when yt-dlp cannot run.
+    fun chaptersInfoJsonBlocking(ctx: Context, pageUrl: String): String {
+        init(ctx)
+        val req = YoutubeDLRequest(pageUrl).addOption("-J").addOption("--skip-download")
+            .addOption("--no-playlist").addOption("--no-warnings")
+        val res = try { YoutubeDL.execute(req) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
+        val out = res.out.trim()
+        if (!out.startsWith("{")) throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No video info found on this page")
+        return out
+    }
+
     // Direct audio address for a page: m4a first (plays everywhere without conversion), else any audio.
     // YouTube goes through InnerTube first (no yt-dlp, any device); yt-dlp is the fallback.
     fun streamUrlBlocking(ctx: Context, pageUrl: String): String {
