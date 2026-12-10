@@ -89,40 +89,178 @@ object YouTubeAccount {
             mapOf("client_id" to c.id, "client_secret" to c.secret, "grant_type" to "refresh_token", "refresh_token" to refreshToken)))
         t?.copy(refreshToken = t.refreshToken.ifEmpty { refreshToken }) ?: throw java.io.IOException("YouTube sign-in expired ($err). Sign in again.") }
 
+    // The key in the browse URL is YouTube's public web-client API key (the
+    // one every youtube.com page ships), not a user credential.
+    private const val BROWSE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+    private val boundedHttp = http.newBuilder().connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+    data class ChannelInfo(val id: String, val title: String)
+    data class BrowseVideos(val videos: List<VideoResult>, val missingChannelIds: Int = 0, val pages: Int = 1)
+    data class ChannelEnumeration(val channels: List<ChannelInfo>, val pages: Int)
+
+    private fun localeHlGl(): Pair<String, String> {
+        val loc = java.util.Locale.getDefault()
+        val hl = loc.language.ifBlank { "en" }.lowercase(java.util.Locale.US)
+        val gl = loc.country.ifBlank { "US" }.uppercase(java.util.Locale.US)
+        return hl to gl
+    }
+    // One raw Innertube browse POST. The token goes only to youtube.com.
+    suspend fun browseRaw(accessToken: String, browseId: String, continuation: String? = null): String = withContext(Dispatchers.IO) {
+        val (hl, gl) = localeHlGl()
+        val client = JSONObject().put("clientName", "TVHTML5").put("clientVersion", "7.20251020.21.00").put("hl", hl).put("gl", gl)
+        val body = JSONObject().put("context", JSONObject().put("client", client)).put("browseId", browseId)
+        if (!continuation.isNullOrBlank()) body.put("continuation", continuation)
+        val req = Request.Builder().url("https://www.youtube.com/youtubei/v1/browse?key=$BROWSE_KEY")
+            .header("Authorization", "Bearer $accessToken").header("Content-Type", "application/json")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        boundedHttp.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} from YouTube")
+            val bytes = r.body?.bytes() ?: ByteArray(0)
+            if (bytes.size > 10 * 1024 * 1024) throw java.io.IOException("YouTube response too large")
+            String(bytes, Charsets.UTF_8) }
+    }
     // Innertube browse with the account token. browseId FEwhat_to_watch is
     // the home/recommendations feed; FEsubscriptions the subscriptions shelf.
-    suspend fun browse(accessToken: String, browseId: String): List<VideoResult> = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("context", JSONObject().put("client", JSONObject()
-            .put("clientName", "TVHTML5").put("clientVersion", "7.20251020.21.00").put("hl", "en").put("gl", "US")))
-            .put("browseId", browseId).toString()
-        val req = Request.Builder().url("https://www.youtube.com/youtubei/v1/browse?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8")
-            .header("Authorization", "Bearer $accessToken").header("Content-Type", "application/json")
-            .post(body.toRequestBody("application/json".toMediaType())).build()
-        http.newCall(req).execute().use { r -> if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} from YouTube"); parseBrowse(r.body?.string() ?: "") }
+    // Throws on HTTP errors, malformed JSON, error payloads, and payloads
+    // with no recognized browse shape: an empty result is a real answer
+    // only when YouTube returned a recognizable browse page.
+    suspend fun browse(accessToken: String, browseId: String): List<VideoResult> =
+        parseBrowse(browseRaw(accessToken, browseId))
+    // Paginated recommendations/home videos. Stops when YouTube stops
+    // offering a new continuation, a token repeats, or maxPages is hit.
+    // A first page with no videos at all is a failure, not an empty account.
+    suspend fun browseVideosPaged(accessToken: String, browseId: String, maxPages: Int = 3): BrowseVideos {
+        val seenTokens = mutableSetOf<String>(); val seenVideos = mutableSetOf<String>()
+        val out = mutableListOf<VideoResult>(); var missing = 0; var token: String? = null; var pages = 0
+        while (pages < maxPages) {
+            val parsed = parseBrowseDetailed(browseRaw(accessToken, browseId, token), System.currentTimeMillis())
+            pages++
+            if (pages == 1 && parsed.videos.isEmpty())
+                throw java.io.IOException("YouTube returned no videos for this account. The sign-in may have expired or YouTube changed its response.")
+            for (v in parsed.videos) { val id = v.url.substringAfter("v=").substringBefore("&")
+                if (seenVideos.add(id)) out += v }
+            missing += parsed.missingChannelIds
+            val next = parsed.nextContinuation ?: break
+            if (!seenTokens.add(next)) break
+            token = next
+        }
+        return BrowseVideos(out, missing, pages)
     }
-    // Walk the browse JSON collecting video renderers (home + shelves).
-    fun parseBrowse(json: String): List<VideoResult> {
-        val out = mutableListOf<VideoResult>(); val seen = mutableSetOf<String>()
-        fun text(o: JSONObject?): String { if (o == null) return ""
-            o.optString("simpleText").ifEmpty { null }?.let { return it }
-            val runs = o.optJSONArray("runs"); val sb = StringBuilder()
-            if (runs != null) for (i in 0 until runs.length()) sb.append(runs.optJSONObject(i)?.optString("text") ?: "")
-            return sb.toString() }
+    // Channel enumeration for subscription import: the TV client's
+    // FEchannels browse page (the desktop's surface), paginated the same
+    // way. Zero channels on the first page is a failure, never "the user
+    // unsubscribed from everything", so callers must not delete feeds from it.
+    suspend fun enumerateChannels(accessToken: String, maxPages: Int = 50): ChannelEnumeration =
+        enumerateChannels(maxPages) { cont -> browseRaw(accessToken, "FEchannels", cont) }
+    suspend fun enumerateChannels(maxPages: Int = 50, fetch: suspend (String?) -> String): ChannelEnumeration {
+        val seenTokens = mutableSetOf<String>(); val found = LinkedHashMap<String, String>()
+        var token: String? = null; var pages = 0
+        while (pages < maxPages) {
+            val json = fetch(token); pages++
+            val page = parseChannelsPage(json)
+            if (pages == 1 && page.channels.isEmpty())
+                throw java.io.IOException("YouTube returned no subscriptions. The sign-in may have expired or YouTube changed its response.")
+            for (c in page.channels) found.putIfAbsent(c.id, c.title)
+            val next = page.nextContinuation ?: break
+            if (!seenTokens.add(next)) break
+            token = next
+        }
+        return ChannelEnumeration(found.entries.map { ChannelInfo(it.key, it.value) }.sortedBy { it.title.lowercase() }, pages)
+    }
+    data class ParsedPage(val videos: List<VideoResult> = emptyList(), val missingChannelIds: Int = 0,
+        val nextContinuation: String? = null, val channels: List<ChannelInfo> = emptyList())
+    private fun runsText(o: JSONObject?): String { if (o == null) return ""
+        o.optString("simpleText").ifEmpty { null }?.let { return it }
+        val runs = o.optJSONArray("runs"); val sb = StringBuilder()
+        if (runs != null) for (i in 0 until runs.length()) sb.append(runs.optJSONObject(i)?.optString("text") ?: "")
+        return sb.toString() }
+    // A browse root must look like a browse answer; anything else (an error
+    // payload, a consent page parsed as JSON, a shape change) fails loudly
+    // instead of looking like an account with no videos or subscriptions.
+    private fun browseRoot(json: String): JSONObject {
+        val root = try { JSONObject(json) } catch (e: Exception) { throw java.io.IOException("YouTube returned an unreadable response") }
+        root.optJSONObject("error")?.let { er ->
+            val msg = er.optString("message").ifEmpty { er.optString("status") }
+            throw java.io.IOException("YouTube browse failed" + if (msg.isNotEmpty()) ": $msg" else "") }
+        val status = root.optJSONObject("playabilityStatus")?.optString("status") ?: ""
+        if (status.isNotEmpty() && status != "OK") throw java.io.IOException("YouTube browse failed: $status")
+        val recognized = root.has("responseContext") || root.has("contents") || root.has("onResponseReceivedActions")
+            || root.has("continuationContents") || root.has("header") || root.has("engagementPanel")
+        if (!recognized) throw java.io.IOException("YouTube returned an unrecognized response")
+        return root
+    }
+    private fun findContinuation(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("continuationCommand")?.optString("token")?.takeIf { it.isNotBlank() }?.let { return it }
+                node.optJSONObject("nextContinuationData")?.optString("continuation")?.takeIf { it.isNotBlank() }?.let { return it }
+                node.optString("continuation").takeIf { node.has("continuationCommand") || node.has("nextContinuationData") }?.let { if (it.isNotBlank()) return it }
+                val keys = node.keys(); while (keys.hasNext()) { findContinuation(node.opt(keys.next()))?.let { return it } }
+            }
+            is org.json.JSONArray -> for (i in 0 until node.length()) { findContinuation(node.opt(i))?.let { return it } }
+        }
+        return null
+    }
+    // Channel id from ANY byline run (not only the first: badges and
+    // separators can precede it), plus a direct channelId field when present.
+    private fun bylineChannel(vr: JSONObject): Pair<String, String> {
+        var channelId = vr.optString("channelId")
+        var name = ""
+        for (key in listOf("shortBylineText", "longBylineText", "owner")) {
+            val byline = vr.optJSONObject(key) ?: continue
+            if (name.isEmpty()) name = runsText(byline)
+            val runs = byline.optJSONArray("runs") ?: continue
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                val id = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId") ?: ""
+                if (id.startsWith("UC")) { channelId = id; name = name.ifEmpty { run.optString("text") }; break }
+            }
+            if (channelId.startsWith("UC")) break
+        }
+        return channelId to name
+    }
+    private fun tileVideo(tile: JSONObject): Triple<String, String, String>? {
+        // TV home tiles: contentId is the video id, metadata carries title/author.
+        if (tile.optString("contentType") != "TILE_CONTENT_TYPE_VIDEO") return null
+        val videoId = tile.optString("contentId"); if (!YouTubeAccountSync.isVideoId(videoId)) return null
+        val meta = tile.optJSONObject("metadata")?.optJSONObject("tileMetadataRenderer") ?: return null
+        val title = meta.optJSONObject("title")?.optString("simpleText")?.trim().orEmpty()
+        if (title.isEmpty()) return null
+        var author = ""
+        val lines = meta.optJSONArray("lines")
+        val items = lines?.optJSONObject(0)?.optJSONObject("lineRenderer")?.optJSONArray("items")
+        val textObj = items?.optJSONObject(0)?.optJSONObject("lineItemRenderer")?.optJSONObject("text")
+        if (textObj != null) author = textObj.optString("simpleText").ifEmpty { runsText(textObj) }
+        return Triple(videoId, title, author.trim())
+    }
+    // Walk the browse JSON collecting video renderers (home + shelves) and
+    // TV tiles. Videos whose byline carries no channel id are counted in
+    // missingChannelIds, never silently dropped from that count.
+    fun parseBrowseDetailed(json: String, nowMs: Long): ParsedPage {
+        val root = browseRoot(json)
+        val out = mutableListOf<VideoResult>(); val seen = mutableSetOf<String>(); var missing = 0
         fun walk(node: Any?) {
             when (node) {
                 is JSONObject -> {
+                    val tile = node.optJSONObject("tileRenderer")
+                    val tiled = tile?.let { tileVideo(it) }
+                    if (tiled != null && seen.add(tiled.first)) {
+                        out += VideoResult(tiled.second, "https://www.youtube.com/watch?v=${tiled.first}", "YouTube", tiled.third, 0, 0, 0, "")
+                        missing++
+                    }
                     val vr = node.optJSONObject("videoRenderer") ?: node.optJSONObject("compactVideoRenderer")
                         ?: node.optJSONObject("gridVideoRenderer")
                     if (vr != null) {
                         val videoId = vr.optString("videoId")
-                        if (videoId.isNotBlank() && seen.add(videoId)) {
-                            val byline = vr.optJSONObject("shortBylineText") ?: vr.optJSONObject("longBylineText")
-                            var channelId = ""; var channelName = text(byline)
-                            val runs = byline?.optJSONArray("runs")
-                            if (runs != null && runs.length() > 0) { val ep = runs.optJSONObject(0)?.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
-                                channelId = ep?.optString("browseId") ?: "" }
-                            out += VideoResult(text(vr.optJSONObject("title")), "https://www.youtube.com/watch?v=$videoId", "YouTube",
-                                channelName, 0, 0, 0, if (channelId.isNotBlank()) "https://www.youtube.com/channel/$channelId" else "")
+                        if (YouTubeAccountSync.isVideoId(videoId) && seen.add(videoId)) {
+                            val (channelId, channelName) = bylineChannel(vr)
+                            val published = YouTubeAccountSync.parseRelativePublishedMs(runsText(vr.optJSONObject("publishedTimeText")), nowMs) ?: 0L
+                            val duration = YouTubeAccountSync.parseDurationSec(runsText(vr.optJSONObject("lengthText")))
+                            val views = YouTubeAccountSync.parseViewCount(runsText(vr.optJSONObject("viewCountText")))
+                            if (!channelId.startsWith("UC")) missing++
+                            out += VideoResult(runsText(vr.optJSONObject("title")).ifEmpty { videoId },
+                                "https://www.youtube.com/watch?v=$videoId", "YouTube", channelName, duration, views, published,
+                                if (channelId.startsWith("UC")) "https://www.youtube.com/channel/$channelId" else "")
                         }
                     }
                     val keys = node.keys(); while (keys.hasNext()) walk(node.opt(keys.next()))
@@ -130,8 +268,41 @@ object YouTubeAccount {
                 is org.json.JSONArray -> for (i in 0 until node.length()) walk(node.opt(i))
             }
         }
-        try { walk(JSONObject(json)) } catch (_: Exception) { }
-        return out
+        walk(root)
+        return ParsedPage(out, missing, findContinuation(root))
+    }
+    fun parseBrowse(json: String): List<VideoResult> = parseBrowseDetailed(json, System.currentTimeMillis()).videos
+    // FEchannels page: TV channel tiles (tileRenderer, as on desktop) and
+    // plain channel renderers, deduplicated by channel id.
+    fun parseChannelsPage(json: String): ParsedPage {
+        val root = browseRoot(json)
+        val found = LinkedHashMap<String, String>()
+        fun walk(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    val tile = node.optJSONObject("tileRenderer")
+                    if (tile != null && tile.optString("contentType") == "TILE_CONTENT_TYPE_CHANNEL") {
+                        val cid = tile.optString("contentId")
+                        val title = tile.optJSONObject("metadata")?.optJSONObject("tileMetadataRenderer")
+                            ?.optJSONObject("title")?.optString("simpleText")?.trim().orEmpty()
+                        if (YouTubeAccountSync.isChannelId(cid)) found.putIfAbsent(cid, title.ifEmpty { cid })
+                    }
+                    val cr = node.optJSONObject("channelRenderer")
+                    if (cr != null) {
+                        val cid = cr.optString("channelId")
+                        if (YouTubeAccountSync.isChannelId(cid)) {
+                            val title = runsText(cr.optJSONObject("title"))
+                            found.putIfAbsent(cid, title.ifEmpty { cid })
+                        }
+                    }
+                    val keys = node.keys(); while (keys.hasNext()) walk(node.opt(keys.next()))
+                }
+                is org.json.JSONArray -> for (i in 0 until node.length()) walk(node.opt(i))
+            }
+        }
+        walk(root)
+        return ParsedPage(nextContinuation = findContinuation(root),
+            channels = found.entries.map { ChannelInfo(it.key, it.value) })
     }
 
     private fun get(url: String, ua: String): String {

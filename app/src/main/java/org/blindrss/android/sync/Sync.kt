@@ -21,6 +21,9 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 postNewArticleNotifications(applicationContext, r.notifyItems,
                     individual = repo.settings.notifyMode.first() == "INDIVIDUAL",
                     cap = repo.settings.notifyCap.first())
+            // An expired YouTube sign-in surfaces once, not on every run.
+            if (repo.settings.flag("yt_expired_pending", false).first() && !repo.settings.flag("yt_expired_notified", false).first()) {
+                notifyYouTubeSignIn(applicationContext); repo.settings.setFlag("yt_expired_notified", true) }
             // Retry only when nothing worked at all (likely offline); one broken feed must not cause endless retries.
             if (r.nothingWorked) Result.retry() else Result.success()
         } catch (_: Exception) { Result.retry() }
@@ -36,7 +39,6 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         }
     }
 }
-
 const val NEW_ARTICLES_CHANNEL = "new_articles"
 const val NEW_ARTICLES_GROUP = "new_articles_group"
 const val EXTRA_OPEN_ARTICLE = "open_article_id"
@@ -44,10 +46,19 @@ const val EXTRA_OPEN_ARTICLE = "open_article_id"
 // are distinguished by their tag (the article id), never by truncating it.
 const val SUMMARY_NOTIFICATION_ID = 1001
 const val INDIVIDUAL_NOTIFICATION_ID = 2001
+const val YT_EXPIRED_NOTIFICATION_ID = 1002
 
 fun ensureNewArticlesChannel(ctx: Context) {
     val nm = ctx.getSystemService(NotificationManager::class.java)
     if (android.os.Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(NEW_ARTICLES_CHANNEL, "New articles", NotificationManager.IMPORTANCE_DEFAULT))
+}
+
+fun notifyYouTubeSignIn(ctx: Context) {
+    ensureNewArticlesChannel(ctx)
+    val nm = ctx.getSystemService(NotificationManager::class.java)
+    val n = NotificationCompat.Builder(ctx, NEW_ARTICLES_CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("BlindRSS").setContentText("Your YouTube sign-in expired. Sign in again in the YouTube account screen.").setAutoCancel(true)
+        .setContentIntent(appPendingIntent(ctx)).build()
+    try { nm.notify(YT_EXPIRED_NOTIFICATION_ID, n) } catch (_: SecurityException) {}
 }
 
 // A tap must reuse the article open-mode decision (reader, player or
