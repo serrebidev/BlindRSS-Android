@@ -100,6 +100,10 @@ fun SettingsScreen(nav: NavController, vm: AppViewModel) {
             supportingContent = { Text(if (ytName.isBlank()) "Not signed in" else "Signed in. Recommendations and subscriptions on the YouTube home view.") },
             trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
             modifier = Modifier.clickable(role = Role.Button) { nav.navigate("ytaccount") }.semantics(mergeDescendants = true) { contentDescription = ctx.getString(R.string.youtube_account) }) }
+        item { ListItem(headlineContent = { Text("Back up and restore") }, leadingContent = { Icon(Icons.Filled.Backup, null) },
+            supportingContent = { Text("Export or restore the whole library as one file. Passwords and keys are not included.") },
+            trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
+            modifier = Modifier.clickable(role = Role.Button) { nav.navigate("backuprestore") }.semantics(mergeDescendants = true) { contentDescription = "Back up and restore" }) }
         item { Heading(stringResource(R.string.preferences)) }
         items(sections) { (label, route, icon) -> ListItem(headlineContent = { Text(stringResource(sectionTitleRes(route))) }, leadingContent = { Icon(icon, null) }, trailingContent = { Icon(Icons.Filled.ChevronRight, null) },
             modifier = Modifier.clickable(role = Role.Button) { nav.navigate("settings/$route") }) }

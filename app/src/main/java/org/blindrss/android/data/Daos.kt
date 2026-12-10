@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.Flow
     @Query("UPDATE feeds SET siteTitle = :siteTitle, description = :description WHERE id = :id") suspend fun updateMeta(id: Long, siteTitle: String, description: String)
     @Query("UPDATE feeds SET category = :newName WHERE category = :oldName") suspend fun renameCategory(oldName: String, newName: String)
     @Query("UPDATE feeds SET lastError = :error, lastErrorAt = :at, consecutiveFailures = consecutiveFailures + 1 WHERE id = :id") suspend fun markFailure(id: Long, error: String?, at: Long)
+    // Backup restore (issue #15): whole-table access for export/snapshot/restore.
+    @Query("DELETE FROM feeds") suspend fun clearAll()
 }
 // List queries return rows without content and with a 300-character description preview: thousands of full
 // articles exhausted the 256 MB heap. Anything that needs the text loads the article by id (byId / observeById).
@@ -86,6 +88,8 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("SELECT * FROM articles ORDER BY date DESC") suspend fun allFull(): List<ArticleEntity>
     @Query("SELECT * FROM articles WHERE feedId = :feedId") suspend fun byFeed(feedId: Long): List<ArticleEntity>
     @Query("UPDATE articles SET id = :to WHERE id = :from") suspend fun rekey(from: String, to: String)
+    // Backup restore (issue #15): full rows, content included (never LIST_COLUMNS).
+    @Query("DELETE FROM articles") suspend fun clearAll()
 }
 @Dao interface MiscDao {
     // Blank-title rows are permanent-delete id markers, not restorable articles.
@@ -132,6 +136,22 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("DELETE FROM downloads WHERE articleId = :id") suspend fun deleteDownload(id: String)
     @Query("SELECT articles.* FROM articles INNER JOIN downloads ON downloads.articleId = articles.id ORDER BY downloads.downloadedAt DESC") fun observeDownloaded(): Flow<List<ArticleEntity>>
     @Query("SELECT articleId FROM downloads") fun observeDownloadIds(): Flow<List<String>>
+    // Backup restore (issue #15): whole-table reads (full tombstone rows,
+    // blank-title permanent-delete markers included) and clears. No schema
+    // change: queries only.
+    @Query("SELECT * FROM deleted_articles") suspend fun allDeleted(): List<DeletedArticleEntity>
+    @Query("SELECT * FROM chapters ORDER BY articleId, startMs, id") suspend fun allChapters(): List<ChapterEntity>
+    @Query("SELECT * FROM playback_state") suspend fun allPlayback(): List<PlaybackStateEntity>
+    @Query("SELECT * FROM downloads") suspend fun allDownloads(): List<DownloadEntity>
+    @Query("SELECT * FROM smart_folders ORDER BY position, id") suspend fun allSmart(): List<SmartFolderEntity>
+    @Query("SELECT * FROM filter_rules ORDER BY position, id") suspend fun allRules(): List<FilterRuleEntity>
+    @Query("DELETE FROM chapters") suspend fun clearAllChapters()
+    @Query("DELETE FROM categories") suspend fun clearAllCategories()
+    @Query("DELETE FROM smart_folders") suspend fun clearAllSmart()
+    @Query("DELETE FROM filter_rules") suspend fun clearAllRules()
+    @Query("DELETE FROM downloads") suspend fun clearAllDownloads()
+    @Query("DELETE FROM playback_state") suspend fun clearAllPlayback()
+    @Query("DELETE FROM deleted_articles") suspend fun clearAllDeleted()
 }
 @Database(entities = [FeedEntity::class, ArticleEntity::class, ChapterEntity::class, DeletedArticleEntity::class, CategoryEntity::class, SmartFolderEntity::class, FilterRuleEntity::class, DownloadEntity::class, PlaybackStateEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {

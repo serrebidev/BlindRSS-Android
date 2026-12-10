@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity() {
                         composable("crashreport") { CrashReportScreen(nav, vm) }
                         composable("settings/provider/{type}") { ProviderSetupScreen(nav, vm, runCatching { org.blindrss.android.settings.ProviderType.valueOf(it.arguments?.getString("type") ?: "MINIFLUX") }.getOrDefault(org.blindrss.android.settings.ProviderType.MINIFLUX)) }
                         composable("settings/{section}") { SettingsSectionScreen(nav, vm, it.arguments?.getString("section") ?: "") }
+                        composable("backuprestore") { BackupScreen(nav, vm) }
                         composable("categories") { CategoriesScreen(nav, vm) }
                         composable("discover") { DiscoverScreen(nav, vm) }
                         composable("ytaccount") { YouTubeAccountScreen(nav, vm) }

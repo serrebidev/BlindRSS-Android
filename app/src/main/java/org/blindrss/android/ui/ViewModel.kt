@@ -34,7 +34,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Miniflux sends saved articles to the read-later services set up on the server (Instapaper, Pocket, Wallabag...).
     val canSaveToIntegrations: StateFlow<Boolean> = repo.settings.provider.map { it == ProviderType.MINIFLUX }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     fun saveToIntegrations(a: ArticleEntity) { viewModelScope.launch { announce(try { repo.saveToIntegrations(a); "Saved: ${a.title}" } catch (e: Exception) { "Save failed: ${e.message}" }) } }
-    fun refreshOnLaunch() { viewModelScope.launch { try { SyncWorker.schedule(getApplication()); if (repo.settings.refreshOnStart.first()) refreshAll(chime = false) } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e) } } }
+    fun refreshOnLaunch() { viewModelScope.launch { try { SyncWorker.schedule(getApplication()); org.blindrss.android.sync.BackupWorker.schedule(getApplication()); if (repo.settings.refreshOnStart.first()) refreshAll(chime = false) } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e) } } }
     // ---- Self-update (GitHub releases) ----
     val appUpdate = MutableStateFlow<org.blindrss.android.update.AppUpdate.ReleaseInfo?>(null)
     fun dismissAppUpdate() { appUpdate.value = null }
@@ -447,4 +447,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (opmlFile.exists()) { val n = repo.importOpml(opmlFile.readText()); opmlFile.delete(); if (n > 0) announce("Imported $n local feeds") }
         } catch (e: Exception) { announce("Import failed: ${e.message}") }
     } }
+    // ---- Library backup and restore (issue #15) ----
+    val backupPending = MutableStateFlow<org.blindrss.android.data.ParsedBackup?>(null)
+    val backupSummary = MutableStateFlow<org.blindrss.android.data.BackupSummary?>(null)
+    val backupBusy = MutableStateFlow(false)
+    val backupMessage = MutableStateFlow("")
+    private fun newLibraryBackup(): org.blindrss.android.data.LibraryBackup {
+        val app: Application = getApplication()
+        val version = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull().orEmpty()
+        return org.blindrss.android.data.LibraryBackup(
+            db = repo.db, settings = repo.settings,
+            episodesDir = { app.getExternalFilesDir("episodes") ?: java.io.File(app.filesDir, "episodes") },
+            appVersion = version)
+    }
+    fun exportBackupTo(uri: android.net.Uri) { viewModelScope.launch {
+        backupBusy.value = true; backupMessage.value = "Creating backup"
+        try {
+            val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                ?: throw org.blindrss.android.data.BackupException("Could not open the chosen file for writing.")
+            out.use { newLibraryBackup().exportTo(it) }
+            backupMessage.value = "Backup saved. It contains your feeds, full articles, deleted articles, folders, rules, playback and settings. Passwords, tokens, API keys, cookies and the YouTube sign-in are not included."
+            announce("Backup saved")
+        } catch (e: Exception) {
+            backupMessage.value = "Backup failed. ${e.message}"; announce("Backup failed: ${e.message}")
+        } finally { backupBusy.value = false } } }
+    fun prepareRestore(uri: android.net.Uri) { viewModelScope.launch {
+        backupBusy.value = true; backupMessage.value = "Checking backup"
+        try {
+            val input = getApplication<Application>().contentResolver.openInputStream(uri)
+                ?: throw org.blindrss.android.data.BackupException("Could not open the chosen file.")
+            val backup = newLibraryBackup()
+            val parsed = input.use { backup.readAndValidate(it) }
+            val (kept, dropped) = backup.downloadsPresentHere(parsed.data.downloads)
+            backupPending.value = parsed
+            backupSummary.value = parsed.summary(kept, dropped, backup.providerIdentityMatches(parsed.data.settings))
+            backupMessage.value = "Backup checked. Review its contents, then confirm to replace the current library."
+        } catch (e: Exception) {
+            backupPending.value = null; backupSummary.value = null
+            backupMessage.value = "This backup was not restored. ${e.message} Your current library is unchanged."
+            announce("Backup rejected: ${e.message}")
+        } finally { backupBusy.value = false } } }
+    fun cancelRestore() { backupPending.value = null; backupSummary.value = null; backupMessage.value = "Restore cancelled. Your current library is unchanged." }
+    fun confirmRestore() { val parsed = backupPending.value ?: return; viewModelScope.launch {
+        backupBusy.value = true; backupMessage.value = "Restoring library"
+        try {
+            val r = newLibraryBackup().restore(parsed)
+            backupPending.value = null; backupSummary.value = null
+            // A restored settings snapshot may have changed the opt-in.
+            org.blindrss.android.sync.BackupWorker.schedule(getApplication())
+            val text = buildString {
+                append("Library restored. "); append(r.counts.describe()); append(".")
+                if (r.downloadsDroppedMissingFile > 0) append(" ${r.downloadsDroppedMissingFile} download entries had no episode file on this device and were skipped; re-download them from the article.")
+                if (!r.providerIdentityMatched) append(" Provider links were cleared because this backup belongs to a different provider account; sign in again and refresh.")
+                append(" Passwords, tokens, API keys, cookies and the YouTube sign-in were not in the backup and your sign-ins on this device are unchanged.")
+            }
+            backupMessage.value = text; announce(text)
+        } catch (e: Exception) {
+            backupMessage.value = "Restore failed. Your current library is unchanged. ${e.message}"
+            announce("Restore failed. Your current library is unchanged.")
+        } finally { backupBusy.value = false } } }
+    fun setScheduledBackup(enabled: Boolean) { viewModelScope.launch {
+        try {
+            repo.settings.setFlag("backup_schedule_enabled", enabled)
+            org.blindrss.android.sync.BackupWorker.schedule(getApplication())
+            announce(if (enabled) "Automatic daily backup on. One backup a day is kept on this device, newest 7 copies." else "Automatic daily backup off.")
+        } catch (e: Exception) { announce("Could not change automatic backup: ${e.message}") } } }
 }

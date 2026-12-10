@@ -293,6 +293,135 @@ class SettingsStore(private val ctx: Context) {
     suspend fun setSkipSilence(v: Boolean) { ctx.ds.edit { it[booleanPreferencesKey("skip_silence")] = v } }
     suspend fun setSponsorBlock(v: Boolean) { ctx.ds.edit { it[booleanPreferencesKey("sponsorblock")] = v } }
     suspend fun setEq(enabled: Boolean, bands: List<Int>) { ctx.ds.edit { it[booleanPreferencesKey("eq_enabled")] = enabled; it[stringPreferencesKey("eq_bands")] = bands.joinToString(",") } }
+    // ---- Library backup (issue #15) ----
+    // Allow-list, not deny-list: a new key added later is excluded until it
+    // is named here. Every device-bound secret stays out: provider secrets
+    // and refresh tokens, per-account secrets/app keys, translation and
+    // discovery API keys, Groups.io key, site cookies and the YouTube
+    // session. Those keys are recognisable ("*_enc", "*_secret", app_key,
+    // acct_*_appkey/refresh) but the allow-list below is the real gate.
+    // Inoreader app_id and provider urls/usernames are plaintext metadata,
+    // not credentials, and are included so a restored library keeps its
+    // provider choice; the user signs in again on the new device.
+    private val BACKUP_EXACT_KEYS = setOf(
+        "provider", "server_url", "username", "app_id",
+        "playback_speed", "sync_interval_min", "notify_new", "notify_mode", "notify_cap",
+        "sync_wifi_only", "refresh_on_start", "save_full_text", "category_downloads",
+        "max_per_feed", "auto_update_check", "feed_ua_preset", "retention_days",
+        "delete_behaviour", "delete_move_target", "confirm_delete", "search_titles_only",
+        "translation_enabled", "translation_provider", "translation_target_language",
+        "discovery_country", "discovery_language", "discovery_city", "discovery_region",
+        "article_open_mode", "youtube_open_mode", "article_sort",
+        "queue", "queue_index", "deleted_article_labels",
+        "yt_import_enabled", "yt_periodic_sync", "yt_add_to_provider", "yt_import_category",
+        "yt_last_sync", "yt_last_status", "yt_known_channels", "yt_account_name", "yt_account_id",
+        "restore_last_view", "last_route", "skip_silence", "sponsorblock",
+        "eq_enabled", "eq_bands", "seek_interval_ms", "refresh_chime",
+        "backup_schedule_enabled")
+    fun isExportableBackupKey(key: String): Boolean {
+        if (key.contains("_enc")) return false
+        if (key in BACKUP_EXACT_KEYS) return true
+        if (key.startsWith("list_")) return true
+        if (key.startsWith("reader_")) return true
+        if (key.startsWith("translation_model_")) return true
+        // Per-archive-recovery state, keyed by preserved feed id.
+        if (key.startsWith("archive_")) return true
+        if (key.startsWith("acct_")) {
+            val field = key.substringAfterLast('_')
+            return field == "url" || field == "user" || field == "appid"
+        }
+        return false
+    }
+    // Typed JSON snapshot of the exportable settings only:
+    // {"key":{"t":"s|b|i|l|f|ss","v":...}}. Never contains a credential.
+    suspend fun backupSettingsJson(): org.json.JSONObject {
+        val out = org.json.JSONObject()
+        for ((key, value) in ctx.ds.data.first().asMap()) {
+            if (!isExportableBackupKey(key.name)) continue
+            val enc = org.json.JSONObject()
+            when (value) {
+                is String -> { enc.put("t", "s"); enc.put("v", value) }
+                is Boolean -> { enc.put("t", "b"); enc.put("v", value) }
+                is Int -> { enc.put("t", "i"); enc.put("v", value) }
+                is Long -> { enc.put("t", "l"); enc.put("v", value) }
+                is Float -> { enc.put("t", "f"); enc.put("v", value.toDouble()) }
+                is Set<*> -> { enc.put("t", "ss"); val arr = org.json.JSONArray(); value.filterIsInstance<String>().forEach { arr.put(it) }; enc.put("v", arr) }
+                else -> continue
+            }
+            out.put(key.name, enc)
+        }
+        return out
+    }
+    // Applies a validated backup snapshot. Credential keys on this device
+    // are never touched (the snapshot cannot contain them). The sync
+    // outbox is always cleared: unaccepted changes replaying months later
+    // or onto another account are worse than losing them. The Miniflux
+    // cursor is cleared only when the provider identity differs.
+    // Queue ids and deleted-label entries are filtered to articles and
+    // tombstones that exist after the Room restore; archive state is
+    // filtered to restored feed ids. Callers pass identityMatches=false
+    // when backup provider/url/user differ from this device's.
+    suspend fun applyBackupSettingsJson(snapshot: org.json.JSONObject, validArticleIds: Set<String>, validDeletedIds: Set<String>, validFeedIds: Set<Long>, identityMatches: Boolean) {
+        ctx.ds.edit { prefs ->
+            // Drop every exportable key first: keys the backup lacks reset
+            // to defaults instead of keeping this device's values.
+            val present = prefs.asMap().keys.map { it.name }
+            for (name in present) if (isExportableBackupKey(name)) {
+                when (name) {
+                    "queue" -> prefs.remove(stringPreferencesKey(name))
+                    "queue_index" -> prefs.remove(intPreferencesKey(name))
+                    "deleted_article_labels" -> prefs.remove(stringSetPreferencesKey(name))
+                    else -> removeExportable(prefs, name)
+                }
+            }
+            prefs.remove(stringPreferencesKey("outbox"))
+            if (!identityMatches) prefs.remove(longPreferencesKey("miniflux_cursor"))
+            val keys = snapshot.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                if (!isExportableBackupKey(name)) continue
+                if (name.startsWith("archive_")) {
+                    val feedId = name.removePrefix("archive_lineage_").removePrefix("archive_").toLongOrNull()
+                    if (feedId == null || feedId !in validFeedIds) continue
+                }
+                val enc = snapshot.optJSONObject(name) ?: continue
+                val t = enc.optString("t")
+                when (t) {
+                    "s" -> { var v = enc.optString("v")
+                        if (name == "queue") v = v.split(",").filter { it in validArticleIds }.joinToString(",")
+                        prefs[stringPreferencesKey(name)] = v }
+                    "b" -> prefs[booleanPreferencesKey(name)] = enc.optBoolean("v")
+                    "i" -> prefs[intPreferencesKey(name)] = enc.optInt("v")
+                    "l" -> prefs[longPreferencesKey(name)] = enc.optLong("v")
+                    "f" -> prefs[floatPreferencesKey(name)] = enc.optDouble("v", 1.0).toFloat()
+                    "ss" -> { val arr = enc.optJSONArray("v") ?: org.json.JSONArray()
+                        val items = (0 until arr.length()).map { arr.optString(it) }
+                        val kept = if (name == "deleted_article_labels")
+                            items.filter { decodeDeletedLabels(it)?.let { d -> d.first in validDeletedIds } ?: false } else items
+                        prefs[stringSetPreferencesKey(name)] = kept.toSet() }
+                }
+            }
+            // Clamp the queue index against the filtered queue.
+            val queueIds = (prefs[stringPreferencesKey("queue")] ?: "").split(",").filter { it.isNotBlank() }
+            val idx = prefs[intPreferencesKey("queue_index")] ?: 0
+            prefs[intPreferencesKey("queue_index")] = if (queueIds.isEmpty()) 0 else idx.coerceIn(0, queueIds.size - 1)
+        }
+    }
+    // Type of an existing exportable entry is unknown through the public
+    // removal API, so try the types this store actually writes for the
+    // given key; MutablePreferences.remove of a differently-typed key is
+    // a no-op in practice because keys are matched by name+type, and the
+    // typed put below overwrites by name on edit regardless. To be safe
+    // we remove under every scalar type.
+    private fun removeExportable(prefs: MutablePreferences, name: String) {
+        prefs.remove(stringPreferencesKey(name)); prefs.remove(booleanPreferencesKey(name))
+        prefs.remove(intPreferencesKey(name)); prefs.remove(longPreferencesKey(name))
+        prefs.remove(floatPreferencesKey(name)); prefs.remove(stringSetPreferencesKey(name))
+    }
+    // Automatic backup (opt-in): enable flag shares the flag() helpers.
+    val backupScheduleEnabled = flag("backup_schedule_enabled", false)
+    val backupLastAt: Flow<Long> = ctx.ds.data.map { it[longPreferencesKey("backup_last_at")] ?: 0L }
+    suspend fun setBackupLastAt(v: Long) { ctx.ds.edit { it[longPreferencesKey("backup_last_at")] = v } }
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey("blindrss_key", null) as? SecretKey)?.let { return it }
