@@ -23,15 +23,28 @@ class ReadAloud(private val ctx: Context, private val repo: Repository, private 
     private val dir get() = File(ctx.cacheDir, "tts")
 
     fun start(a: ArticleEntity) { job?.cancel(); job = scope.launch {
-        try { speak(a) } catch (e: CancellationException) { throw e } catch (e: Exception) { synthesizing = false; announce("Read aloud failed: ${e.message}") } } }
+        try { speak(a, null, "") } catch (e: CancellationException) { throw e } catch (e: Exception) { synthesizing = false; announce("Read aloud failed: ${e.message}") } } }
 
-    private suspend fun speak(row: ArticleEntity) {
+    // Translated reader text: spoken as supplied, in the target language's
+    // voice when the device has one (the read-aloud entry point otherwise
+    // always refetches the original text).
+    fun startTranslated(a: ArticleEntity, text: String, languageTag: String) { job?.cancel(); job = scope.launch {
+        try { speak(a, text, languageTag) } catch (e: CancellationException) { throw e } catch (e: Exception) { synthesizing = false; announce("Read aloud failed: ${e.message}") } } }
+
+    private suspend fun speak(row: ArticleEntity, overrideText: String?, languageTag: String) {
         val a = repo.articles.byId(row.id) ?: row // list rows carry no content
         val engine = engine()
+        if (languageTag.isNotBlank()) {
+            val result = try { engine.setLanguage(java.util.Locale.forLanguageTag(languageTag)) } catch (_: Exception) { TextToSpeech.LANG_NOT_SUPPORTED }
+            if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED)
+                announce("No speech voice for $languageTag on this device. Reading with the default voice.")
+        }
         withContext(Dispatchers.IO) { dir.deleteRecursively(); dir.mkdirs() }
-        val body = try { repo.fullText(a) } catch (_: Exception) { a.content.ifBlank { a.description } }
-        val feed = repo.feeds.byId(a.feedId)?.title.orEmpty()
-        val text = "${a.title}. ${if (feed.isNotEmpty()) "From $feed. " else ""}${FullText.toPlain(body)}"
+        val text = if (!overrideText.isNullOrBlank()) overrideText else {
+            val body = try { repo.fullText(a) } catch (_: Exception) { a.content.ifBlank { a.description } }
+            val feed = repo.feeds.byId(a.feedId)?.title.orEmpty()
+            "${a.title}. ${if (feed.isNotEmpty()) "From $feed. " else ""}${FullText.toPlain(body)}"
+        }
         val parts = chunks(text, TextToSpeech.getMaxSpeechInputLength() - 100)
         synthesizing = true
         player.onEnded = { if (!synthesizing) finished(a) }

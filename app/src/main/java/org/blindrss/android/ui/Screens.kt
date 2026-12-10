@@ -312,8 +312,23 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val structuredParts = structuredState?.parts?.takeIf { it.isNotEmpty() }
                 val useStructured = rStructured && structuredParts != null
                 val wantPlain = !useStructured && structuredState != null
-                val blocks = remember(bodyHtml, presentation, wantPlain) { if (!wantPlain) emptyList() else FullText.blocksStyled(bodyHtml, presentation) }
-                val rowCount = if (useStructured) structuredParts!!.size else blocks.size
+                val styledBlocks = remember(bodyHtml, presentation, wantPlain) { if (!wantPlain) emptyList() else FullText.blocksStyled(bodyHtml, presentation) }
+                // Translation (Settings > Reading) works on the unstyled blocks and is
+                // only ever offered per article on demand, never automatic on open.
+                // Deliberate integration choice: a shown translation renders as plain
+                // paragraph blocks in BOTH reader modes, so translated headings stay
+                // heading stops and no list/table semantics are half-translated. The
+                // original structured view is untouched underneath and returns in one
+                // toggle via the Show original control in the fetch item below.
+                val origBlocks = remember(bodyHtml) { FullText.blocks(bodyHtml) }
+                val trState = rememberArticleTranslation()
+                LaunchedEffect(bodyHtml) { trState.reset() }
+                val showingTranslated = trState.showingTranslated && trState.translatedBlocks != null
+                val translatedShown = remember(trState.translatedBlocks, rBullets, rQuotes) {
+                    trState.translatedBlocks?.withPresentation(FullText.Presentation(rBullets, rQuotes)) ?: emptyList()
+                }
+                val blocks = if (showingTranslated) translatedShown else styledBlocks
+                val rowCount = if (useStructured && !showingTranslated) structuredParts!!.size else blocks.size
                 // Reading position, the desktop status bar's "Line X of Y" as
                 // an Android readout: the three fixed rows (title, buttons,
                 // fetch) precede the body rows in the list. The unit is the
@@ -323,17 +338,24 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
                 val firstVisible by remember { derivedStateOf { listState.firstVisibleItemIndex } }
                 val readingPos = (firstVisible - 2).coerceIn(1, maxOf(1, rowCount))
                 LazyColumn(state = listState) {
-                    item { Text(a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (rowCount > 1) Text(if (useStructured) stringResource(R.string.reading_position_part, readingPos, rowCount) else stringResource(R.string.reading_position, readingPos, rowCount), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: ${if (useStructured) "part" else "paragraph"} $readingPos of $rowCount" }) }
+                    item { Text(if (showingTranslated && !trState.translatedTitle.isNullOrBlank()) trState.translatedTitle!! else a.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() }); Text(DateFormat.getDateTimeInstance().format(Date(a.date)), style = MaterialTheme.typography.labelMedium); if (a.author.isNotBlank()) Text("By ${a.author}", style = MaterialTheme.typography.labelMedium); if (rowCount > 1) Text(if (useStructured && !showingTranslated) stringResource(R.string.reading_position_part, readingPos, rowCount) else stringResource(R.string.reading_position, readingPos, rowCount), style = MaterialTheme.typography.labelMedium, modifier = Modifier.semantics { contentDescription = "Reading position: ${if (useStructured && !showingTranslated) "part" else "paragraph"} $readingPos of $rowCount" }) }
                     item { Row { Button(onClick = { vm.toggleFavorite(a) }, Modifier.semantics { contentDescription = if (a.isFavorite) "Remove favorite" else "Add favorite" }) { Text(if (a.isFavorite) stringResource(R.string.unfavorite) else stringResource(R.string.favorite)) }; Spacer(Modifier.width(8.dp)); Button(onClick = { vm.setRead(a, !a.isRead) }, Modifier.semantics { contentDescription = if (a.isRead) ctx.getString(R.string.mark_unread) else ctx.getString(R.string.mark_read) }) { Text(if (a.isRead) stringResource(R.string.mark_unread) else stringResource(R.string.mark_read)) }; if (a.mediaUrl != null) { Spacer(Modifier.width(8.dp)); Button(onClick = { vm.play(a); nav.navigate("player") }, Modifier.semantics { contentDescription = "Play media" }) { Text(stringResource(R.string.play)) } } } }
-                    item { Button(onClick = { loadingFull = true; vm.loadFullText(a) { t -> if (t != null) fullText = t; loadingFull = false } }, Modifier.semantics { contentDescription = "Fetch full article text" }) { Text(if (loadingFull) "Fetching full text..." else if (fullText != null) "Full text shown. Fetch again" else stringResource(R.string.fetch_full_text)) } }
-                    // Each row is its own TalkBack stop with its real text.
+                    item { Column { Button(onClick = { loadingFull = true; vm.loadFullText(a) { t -> if (t != null) fullText = t; loadingFull = false } }, Modifier.semantics { contentDescription = "Fetch full article text" }) { Text(if (loadingFull) "Fetching full text..." else if (fullText != null) "Full text shown. Fetch again" else stringResource(R.string.fetch_full_text)) }
+                        val trEnabled by vm.repo.settings.translationEnabled.collectAsState(false)
+                        TranslationControls(enabledInSettings = trEnabled, busy = trState.busy, showingTranslated = trState.showingTranslated, hasTranslation = trState.translatedBlocks != null,
+                            onTranslateNow = { if (trState.translatedBlocks != null) { trState.showingTranslated = true; vm.announce("Showing translation") } else scope.launch { trState.translateNow(ctx, vm.repo.settings, a.title, origBlocks) { vm.announce(it) } } },
+                            onShowTranslatedChange = { trState.showingTranslated = it; vm.announce(if (it) "Showing translation" else "Showing original") },
+                            onReadTranslatedAloud = if (trState.showingTranslated) ({ trState.spokenText(a.title)?.let { vm.readAloudTranslated(a, it, trState.targetLanguage) } }) else null) } }
+                    // Each body row is its own TalkBack stop with its real text.
                     // Do NOT set contentDescription here (outside the spoken
                     // table-cell fallback): it would replace the text TalkBack
-                    // reads (the old "Article body" bug).
-                    if (useStructured) {
+                    // reads (the old "Article body" bug). While a translation is
+                    // shown, rows are the plain translated blocks above; Show
+                    // original restores the structured rows below in one toggle.
+                    if (!showingTranslated && useStructured) {
                         val sp = structuredParts!!
                         items(sp.size, key = { it }) { i -> StructuredPart(sp[i], presentation) }
-                    } else if (rStructured && structuredState == null) {
+                    } else if (!showingTranslated && rStructured && structuredState == null) {
                         if (bodyHtml.isNotBlank()) item { Text("Preparing article", style = MaterialTheme.typography.bodyLarge) }
                     } else if (blocks.isEmpty()) {
                         item { Text("No article text available. Use Open externally to read in your browser.", style = MaterialTheme.typography.bodyLarge) }

@@ -227,6 +227,8 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                 item { val v by s.readerImageAlt.collectAsState(false); SwitchRow(stringResource(R.string.image_descriptions), v, "Reads image alt text in the reader.") { scope.launch { s.setFlag("reader_image_alt", it) } } }
                 item { Heading(stringResource(R.string.search)) }
                 item { val v by s.searchTitlesOnly.collectAsState(false); SwitchRow(stringResource(R.string.search_titles_only), v, "Off searches titles and article text.") { scope.launch { s.setFlag("search_titles_only", it) } } }
+                item { TranslationSettingsSection(s) { status = it } }
+                item { Status(status) }
             } }
         "lists" -> { val lp by s.listPrefs.collectAsState(ListReadingPrefs()); fun save(p: ListReadingPrefs) { scope.launch { s.setListPrefs(p) } }
             SettingsPage("Article lists", nav, vm) {

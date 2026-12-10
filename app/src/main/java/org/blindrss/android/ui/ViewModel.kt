@@ -16,6 +16,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val player = PlayerController.get(app)
     private val reader = org.blindrss.android.playback.ReadAloud(app, repo, player) { announce(it) }
     fun readAloud(a: ArticleEntity) { announce("Preparing speech"); reader.start(a) }
+    fun readAloudTranslated(a: ArticleEntity, text: String, languageTag: String) { announce("Preparing speech"); reader.startTranslated(a, text, languageTag) }
     val announcements = MutableStateFlow("")
     fun announce(msg: String) { announcements.value = msg }
     val feeds: StateFlow<List<FeedEntity>> = repo.feeds.observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
