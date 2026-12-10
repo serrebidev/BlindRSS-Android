@@ -26,9 +26,13 @@ object YouTubeAccount {
     private const val TV_UA = "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36"
     private val http = OkHttpClient()
 
-    data class ClientConstants(val id: String, val secret: String)
+    data class ClientConstants(val id: String, val secret: String) {
+        override fun toString(): String = "ClientConstants(id=$id, secret=[REDACTED])"
+    }
     data class DeviceCode(val userCode: String, val deviceCode: String, val verificationUrl: String, val intervalSec: Int, val expiresInSec: Int)
-    data class Tokens(val accessToken: String, val refreshToken: String)
+    data class Tokens(val accessToken: String, val refreshToken: String) {
+        override fun toString(): String = "Tokens(accessToken=[REDACTED], refreshToken=[REDACTED])"
+    }
 
     // MediaServiceCore ClientData patterns (first occurrence is the TV one).
     private val ID_RE = Regex("""clientId:"([-\w]+\.apps\.googleusercontent\.com)",\n?[$\w]+:"\w+"""")
@@ -115,9 +119,13 @@ object YouTubeAccount {
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         boundedHttp.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} from YouTube")
-            val bytes = r.body?.bytes() ?: ByteArray(0)
-            if (bytes.size > 10 * 1024 * 1024) throw java.io.IOException("YouTube response too large")
-            String(bytes, Charsets.UTF_8) }
+            // Streamed cap: stop the download past 10 MB instead of checking
+            // an already-buffered body.
+            val stream = r.body?.byteStream() ?: return@use ""
+            val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+            while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+                if (total > 10 * 1024 * 1024) throw java.io.IOException("YouTube response too large"); out.write(buf, 0, n) }
+            out.toString("UTF-8") }
     }
     // Innertube browse with the account token. browseId FEwhat_to_watch is
     // the home/recommendations feed; FEsubscriptions the subscriptions shelf.
@@ -305,13 +313,21 @@ object YouTubeAccount {
             channels = found.entries.map { ChannelInfo(it.key, it.value) })
     }
 
+    // Streamed bounded body read (cap stops the download, not just the parse).
+    private fun boundedText(body: okhttp3.ResponseBody?, maxBytes: Int, url: String): String {
+        val stream = body?.byteStream() ?: return ""
+        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+        while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+            if (total > maxBytes) throw java.io.IOException("Response too large for $url"); out.write(buf, 0, n) }
+        return out.toString("UTF-8")
+    }
     private fun get(url: String, ua: String): String {
         http.newCall(Request.Builder().url(url).header("User-Agent", ua).build()).execute().use { r ->
-            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); return r.body?.string() ?: "" } }
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); return boundedText(r.body, 4_000_000, url) } }
     private fun postForm(url: String, fields: Map<String, String>): String {
         val form = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
         http.newCall(Request.Builder().url(url).post(form).build()).execute().use { r ->
-            val text = r.body?.string() ?: ""
+            val text = boundedText(r.body, 4_000_000, url)
             // The token endpoint answers 4xx while pending; the body still
             // carries the machine-readable error, so return it for parsing
             // unless it is not JSON at all.

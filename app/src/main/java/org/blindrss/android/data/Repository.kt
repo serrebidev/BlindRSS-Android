@@ -91,6 +91,7 @@ class Repository(val ctx: Context) {
     suspend fun addFeed(urlInput: String, categoryInput: String = "Uncategorized", syncAfter: Boolean = true, localOnly: Boolean = false): FeedEntity = withContext(Dispatchers.IO) {
         val category = FolderPath.canonical(categoryInput)
         val url = resolveFeedUrl(urlInput)
+        if (YouTubeAccountSync.isRecFeed(url)) throw java.io.IOException("That address is reserved for the YouTube recommendations feed")
         feeds.byUrl(url)?.let { existing ->
             if (syncAfter && category != "Uncategorized" && !existing.category.equals(category, ignoreCase = true)) {
                 updateFeed(existing, existing.title, category, existing.url)
@@ -143,7 +144,7 @@ class Repository(val ctx: Context) {
         // only its title and category can be edited here.
         if (YouTubeAccountSync.isRecFeed(cur.url)) {
             if (urlInput.trim() != cur.url) throw java.io.IOException("The YouTube recommendations feed address cannot be changed")
-            feeds.update(cur.copy(title = title, category = category)); return@withContext
+            feeds.update(cur.copy(title = title, category = category)); folders.ensurePath(FolderPath.decode(category)); return@withContext
         }
         cur.remoteId?.let { remote ->
             if (title != cur.title || category != cur.category) (buildProvider() ?: throw java.io.IOException("No provider signed in")).updateFeed(remote, cur.title, title, FolderPath.display(cur.category), FolderPath.display(category))
@@ -152,22 +153,28 @@ class Repository(val ctx: Context) {
         val typed = urlInput.trim(); if (typed.isEmpty()) throw java.io.IOException("Feed address is required")
         if (typed == cur.url) { feeds.update(cur.copy(title = title, category = category)); folders.ensurePath(FolderPath.decode(category)); return@withContext }
         val url = resolveFeedUrl(typed)
+        if (YouTubeAccountSync.isRecFeed(url)) throw java.io.IOException("That address is reserved for the YouTube recommendations feed")
         feeds.byUrl(url)?.takeIf { it.id != cur.id }?.let { throw java.io.IOException("Already subscribed at that address: ${it.title}") }
         val parsed = if (MediaSites.listingKind(url) != null) fetchListingFeed(url) else {
             val body = fetchText(url); if (!looksLikeFeed(body)) throw java.io.IOException("No feed found at $url"); FeedParser.parse(body, url) }
-        db.withTransaction { adoptArticles(cur.id, url, parsed.articles)
-            feeds.update(cur.copy(url = url, title = title, category = category, lastError = null, lastSuccessAt = System.currentTimeMillis(), consecutiveFailures = 0)) }
+        // Label-sidecar rekeys are DataStore writes: apply them only after
+        // the Room transaction commits, so a rollback cannot strand them.
+        val labelMoves = db.withTransaction { val moves = adoptArticles(cur.id, url, parsed.articles)
+            feeds.update(cur.copy(url = url, title = title, category = category, lastError = null, lastSuccessAt = System.currentTimeMillis(), consecutiveFailures = 0)); moves }
+        for ((from, to) in labelMoves) settings.moveDeletedLabels(from, to)
         folders.ensurePath(FolderPath.decode(category))
         saveArticles(feeds.byId(cur.id)!!, parsed.articles)
     }
     // Article ids hash the feed address, so a moved feed would come back as all new. Articles (and deleted ones) that
     // the new address still lists keep their read, favorite, download, resume and chapter state under the new ids.
     // ponytail: the saved Up next queue keeps old ids; a moved episode drops out of it at the next launch.
-    private suspend fun adoptArticles(feedId: Long, newUrl: String, parsed: List<ParsedArticle>) {
+    private suspend fun adoptArticles(feedId: Long, newUrl: String, parsed: List<ParsedArticle>): List<Pair<String, String>> {
         val incoming = parsed.map { Keyed(FeedParser.stableId(newUrl, it.guid), it.url, it.mediaUrl) }
         for ((from, to) in rekeyPlan(articles.byFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) {
             articles.rekey(from, to); misc.rekeyDownload(from, to); misc.rekeyPlayback(from, to); misc.rekeyChapters(from, to) }
-        for ((from, to) in rekeyPlan(misc.deletedByFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) { misc.rekeyDeleted(from, to); settings.moveDeletedLabels(from, to) }
+        val labelMoves = mutableListOf<Pair<String, String>>()
+        for ((from, to) in rekeyPlan(misc.deletedByFeed(feedId).map { Keyed(it.id, it.url, it.mediaUrl) }, incoming)) { misc.rekeyDeleted(from, to); labelMoves += from to to }
+        return labelMoves
     }
     data class RefreshResult(val newArticles: Int, val toNotify: Int, val failedFeeds: Int, val localFeeds: Int, val providerError: String?, val nothingWorked: Boolean, val notifyItems: List<NotifyItem> = emptyList())
     // One refresh for the Refresh button and the background worker: local feeds 8 at a time, then the provider.
@@ -193,7 +200,7 @@ class Repository(val ctx: Context) {
         trimFeeds()
         // Trim/retention may have deleted a just-inserted article before its
         // notification posts; keep only rows that survived.
-        val survived = if (notifyItems.isEmpty()) emptyList() else { val ids = articles.existingIds(notifyItems.map { it.id }).toHashSet(); notifyItems.filter { it.id in ids } }
+        val survived = if (notifyItems.isEmpty()) emptyList() else { val ids = notifyItems.map { it.id }.chunked(500).flatMap { articles.existingIds(it) }.toHashSet(); notifyItems.filter { it.id in ids } }
         saveOfflineText()
         val failed = counts.count { it == null }
         RefreshResult(total, survived.size, failed, local.size, err, failed == local.size && (p0 == null || err != null) && (local.isNotEmpty() || p0 != null), survived)
@@ -201,7 +208,7 @@ class Repository(val ctx: Context) {
     // Settings > Sync > Keep per feed: drop the oldest beyond the limit, favorites always kept.
     // Retention by age (Settings > Sync) drops non-favorites older than the cutoff.
     private suspend fun trimFeeds() { val keep = settings.maxPerFeed.first(); if (keep > 0) for (f in feeds.all()) if (!YouTubeAccountSync.isRecFeed(f.url)) articles.trimFeed(f.id, keep)
-        val days = settings.retentionDays.first(); if (days > 0) articles.deleteOlderThan(System.currentTimeMillis() - days * 86_400_000L) }
+        val days = settings.retentionDays.first(); if (days > 0) articles.deleteOlderThanExcludingRecs(System.currentTimeMillis() - days * 86_400_000L) }
     // Cookie-free fetch for Sky resolution only: the Podfollow link comes
     // from untrusted summary HTML, so it must never carry the user's site
     // clearance cookies (fetchFeed/fetchText attach them). HTTPS only, a
@@ -213,9 +220,12 @@ class Repository(val ctx: Context) {
         client.newCall(Request.Builder().url(url).header("User-Agent", "BlindRSS").build()).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url")
             val body = r.body ?: throw java.io.IOException("Empty response for $url")
-            val bytes = body.bytes()
-            if (bytes.size > 2_000_000) throw java.io.IOException("Response too large for $url")
-            decode(bytes, body.contentType()?.charset()) }
+            // Bounded stream read: the 2 MB cap must stop the download, not
+            // merely reject an already-buffered body.
+            val stream = body.byteStream(); val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+            while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+                if (total > 2_000_000) throw java.io.IOException("Response too large for $url"); out.write(buf, 0, n) }
+            decode(out.toByteArray(), body.contentType()?.charset()) }
     }
     // Sky podcast media for one parsed batch, keyed by index into the batch:
     // resolved audio where the summary links a Podfollow series, nothing
@@ -283,7 +293,7 @@ class Repository(val ctx: Context) {
     // semantics); a rule with stop set ends processing after it applies.
     private fun applyRules(start: ArticleEntity, rules: List<FilterRuleEntity>, feedTitle: String? = null): ArticleEntity? =
         RuleEngine.apply(start, rules, feedTitle)
-    fun ruleMatches(r: FilterRuleEntity, a: ArticleEntity): Boolean = RuleEngine.matches(r, a)
+    fun ruleMatches(r: FilterRuleEntity, a: ArticleEntity, feedTitle: String? = null): Boolean = RuleEngine.matches(r, a, feedTitle)
     // Delete behaviour setting: TOMBSTONE keeps a restorable copy in Deleted
     // Articles (default); PERMANENT keeps only a blank-title id marker in the
     // tombstone table — invisible in Deleted Articles (its query skips blank
@@ -293,8 +303,8 @@ class Repository(val ctx: Context) {
         val a = articles.byId(row.id) ?: row // list rows carry no content; the trash copy needs it
         when (settings.deleteBehaviour.first()) {
             "MOVE" -> articles.setFolder(a.id, FolderPath.canonical(settings.deleteMoveTarget.first()))
-            "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id) }
-            else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id) }
+            "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
+            else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
         }
     }
     // Bulk delete (issue #16): one transaction, label sidecar maintained
@@ -303,17 +313,23 @@ class Repository(val ctx: Context) {
         val behaviour = settings.deleteBehaviour.first()
         val target = FolderPath.canonical(settings.deleteMoveTarget.first())
         val done = mutableListOf<String>()
+        // DataStore label-sidecar writes are recorded here and applied only
+        // after the Room transaction commits, so a rollback cannot strand a
+        // sidecar entry for an article that was never deleted.
+        val labelSaves = mutableListOf<Pair<String, String>>(); val labelClears = mutableListOf<String>()
         db.withTransaction {
             for (row in rows) {
                 val a = articles.byId(row.id) ?: continue
                 when (behaviour) {
                     "MOVE" -> articles.setFolder(a.id, target)
-                    "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); settings.clearDeletedLabels(a.id); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
-                    else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); settings.saveDeletedLabels(a.id, a.labels); articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
+                    "PERMANENT" -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, "", a.url)); labelClears += a.id; articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
+                    else -> { misc.insertDeleted(DeletedArticleEntity(a.id, a.feedId, a.title, a.url, a.content, a.description, a.date, a.author, a.isRead, a.isFavorite, a.mediaUrl, a.mediaType)); labelSaves += a.id to a.labels; articles.deleteById(a.id); misc.deleteChapters(a.id); misc.deletePlayback(a.id); misc.deleteDownload(a.id) }
                 }
                 done += a.id
             }
         }
+        for ((id, labels) in labelSaves) settings.saveDeletedLabels(id, labels)
+        for (id in labelClears) settings.clearDeletedLabels(id)
         return Triple(done.size, done, behaviour)
     }
     // Restoring also restores the labels saved beside the tombstone, so a
@@ -516,11 +532,12 @@ class Repository(val ctx: Context) {
     private suspend fun removeRecFeeds() { for (f in feeds.all().filter { YouTubeAccountSync.isRecFeed(it.url) }) { articles.deleteByFeed(f.id); feeds.delete(f) } }
     private suspend fun ensureRecFeed(accountId: String): FeedEntity {
         val url = YouTubeAccountSync.recFeedUrl(accountId)
-        val category = settings.ytImportCategory.first()
+        val category = FolderPath.canonical(settings.ytImportCategory.first())
         feeds.byUrl(url)?.let { return it }
         // A feed for a different account never survives an account switch.
         removeRecFeeds()
         val id = feeds.insert(FeedEntity(url = url, title = YouTubeAccountSync.REC_TITLE, category = category, description = "Recommendations from your signed-in YouTube account.", siteTitle = YouTubeAccountSync.REC_TITLE, muted = true))
+        folders.ensurePath(FolderPath.decode(category))
         return feeds.byId(id)!! }
     private suspend fun recordYtFailure(e: Exception) {
         val msg = e.message ?: e.javaClass.simpleName
@@ -557,7 +574,7 @@ class Repository(val ctx: Context) {
             // an explicit first-seen date, ordered so YouTube's order holds.
             val date = if (v.uploadDateMs > 0) v.uploadDateMs else now - position * 1_000L
             val base = ArticleEntity(id, feed.id, v.title, v.url, "", "", date, v.uploader, mediaUrl = null, mediaType = "video/youtube")
-            applyRules(base, rules)?.let { a -> a.copy(labels = (a.labels.split(",") + "__yt_rec" + "__no_notify").filter { it.isNotBlank() }.distinct().joinToString(",")) } }
+            applyRules(base, rules, feed.title)?.let { a -> a.copy(labels = (a.labels.split(",") + "__yt_rec" + "__no_notify").filter { it.isNotBlank() }.distinct().joinToString(",")) } }
         val rows = articles.insertAll(entities)
         val newCount = entities.zip(rows).count { it.second != -1L }
         // Recommendations churn: drop rows no longer recommended (favorites
@@ -695,8 +712,8 @@ class Repository(val ctx: Context) {
                     if (apiKey.isNotBlank()) { val apiHtml = GroupsIoApi.topicRef(t.jsonUrl)?.let { (_, topicId) ->
                         try { GroupsIoApi.messagesHtml(fetchJsonAuth(GroupsIoApi.messagesUrl(topicId), apiKey)) } catch (_: Exception) { "" } } ?: ""
                         if (FullText.plainLength(apiHtml) >= 200) return apiHtml } }
-                if (t.kind == ForumText.Kind.REDDIT) { val first = fetchJson(t.jsonUrl)
-                    val thread = ForumText.redditHtmlExpanded(first) { u -> fetchJson(u) }
+                if (t.kind == ForumText.Kind.REDDIT) { val first = fetchBoundedNoCookies(t.jsonUrl, 4_000_000) ?: throw java.io.IOException("Reddit fetch failed for ${t.jsonUrl}")
+                    val thread = ForumText.redditHtmlExpanded(first) { u -> fetchBoundedNoCookies(u, 4_000_000) ?: throw java.io.IOException("Reddit fetch failed for $u") }
                     if (FullText.plainLength(thread) >= 200) return thread }
                 val payloads = when (t.kind) {
                     // Public HTML pages: follow Groups.io paging (a message
@@ -738,18 +755,27 @@ class Repository(val ctx: Context) {
             .header("Accept", "text/html,application/xhtml+xml").build()).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
     }
+    // Streamed bounded body read: the cap stops the download instead of
+    // rejecting an already-buffered body. Used by the JSON API fetches.
+    private fun readBounded(body: okhttp3.ResponseBody?, maxBytes: Int, url: String): String {
+        val stream = body?.byteStream() ?: return ""
+        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+        while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+            if (total > maxBytes) throw java.io.IOException("Response too large for $url"); out.write(buf, 0, n) }
+        return out.toString("UTF-8")
+    }
     // Authenticated JSON API (Groups.io): Bearer API key, no site cookies.
     private suspend fun fetchJsonAuth(url: String, bearer: String): String = withContext(Dispatchers.IO) {
         http.newCall(Request.Builder().url(url).header("Authorization", "Bearer $bearer")
             .header("Accept", "application/json").build()).execute().use { r ->
-            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); readBounded(r.body, 4_000_000, url) }
     }
     // JSON APIs (Reddit, Lemmy) with the same identity as article pages.
     private suspend fun fetchJson(url: String): String = withContext(Dispatchers.IO) {
         val (ua, cookies) = identity()
         http.newCall(Request.Builder().url(url).identity(url, ua, cookies)
             .header("Accept", "application/json").build()).execute().use { r ->
-            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); r.body?.string() ?: "" }
+            if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code} for $url"); readBounded(r.body, 4_000_000, url) }
     }
     // yt-dlp is blocking; its info JSON plus the subtitle track become the article.
     // Caption candidates are tried in ranked order for the real interface
@@ -770,10 +796,11 @@ class Repository(val ctx: Context) {
         YoutubeText.buildHtml(info, lines)
     }
     // Cookie-free bounded GET (caption tracks, chapter JSON): only a
-    // User-Agent, http/https only, body capped at [maxBytes].
+    // User-Agent, HTTPS only (a feed-supplied chapters URL must not reach a
+    // private LAN address over plaintext), body capped at [maxBytes].
     private suspend fun fetchBoundedNoCookies(url: String, maxBytes: Int): String? = withContext(Dispatchers.IO) {
         val u = try { java.net.URI(url) } catch (_: Exception) { return@withContext null }
-        if (u.scheme !in listOf("https", "http") || u.host.isNullOrBlank()) return@withContext null
+        if (!u.scheme.equals("https", true) || u.host.isNullOrBlank()) return@withContext null
         val ua = identity().first
         http.newCall(Request.Builder().url(url).header("User-Agent", ua).header("Accept", "application/json, text/vtt, */*;q=0.1").build()).execute().use { r ->
             if (!r.isSuccessful) null else r.body?.byteStream()?.use { input ->
@@ -1017,6 +1044,7 @@ class Repository(val ctx: Context) {
                     }
                 }, MIGRATION_4_5).fallbackToDestructiveMigration().build(),
             OkHttpClient.Builder().cache(Cache(java.io.File(ctx.applicationContext.cacheDir, "http"), 50L * 1024 * 1024))
-                .addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.archiveCredentialStripper).build()).also { instance = it } }
+                .addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.archiveCredentialStripper)
+                .addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.crossHostCredentialStripper).build()).also { instance = it } }
     }
 }

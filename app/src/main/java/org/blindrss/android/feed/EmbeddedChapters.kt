@@ -193,8 +193,12 @@ object EmbeddedChapters {
         fun range(range: String): Pair<ByteArray, String?> {
             http.newCall(Request.Builder().url(url).header("User-Agent", ua).header("Range", range).build()).execute().use { r ->
                 if (!r.isSuccessful && r.code != 206) return ByteArray(0) to null
-                val bodyBytes = r.body?.bytes() ?: return ByteArray(0) to null
-                return bodyBytes.copyOf(minOf(bodyBytes.size, MAX_MOOV)) to r.header("Content-Range")
+                // Bounded stream read: a server ignoring Range must not be
+                // able to force an unbounded body into memory before the cap.
+                val stream = r.body?.byteStream() ?: return ByteArray(0) to null
+                val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+                while (total < MAX_MOOV) { val n = stream.read(buf, 0, minOf(buf.size, MAX_MOOV - total)); if (n < 0) break; total += n; out.write(buf, 0, n) }
+                return out.toByteArray() to r.header("Content-Range")
             }
         }
         val (prefix, _) = range("bytes=0-${MAX_MOOV - 1}")

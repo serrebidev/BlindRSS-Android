@@ -412,7 +412,7 @@ fun HomeScreen(nav: NavController, vm: AppViewModel) {
                 items(visibleRows, key = { row -> if (row is FolderNode) "folder-${row.encoded}" else "feed-${(row as FeedEntity).id}" }) { row ->
                     if (row is FolderNode) {
                         val open = row.encoded in expanded
-                        CategoryRow(row.encoded, row.branchFeeds, open, nav, vm, level = row.level, directCount = row.directFeeds.size) { expanded = if (open) expanded - row.encoded else expanded + row.encoded }
+                        CategoryRow(row.encoded, row.branchFeeds, open, nav, vm, onToggle = { expanded = if (open) expanded - row.encoded else expanded + row.encoded }, level = row.level, directCount = row.directFeeds.size)
                     } else {
                         val f = row as FeedEntity
                         FeedRow(f, FolderPath.display(f.category), nav, vm)

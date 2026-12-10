@@ -252,7 +252,14 @@ class PlayerController private constructor(private val ctx: Context, private val
         // the scope handler, crashed the app) before resume could run.
         try { if (!repo.settings.sponsorBlock.first()) return
         val vid = Regex("(?:v=|youtu\\.be/|/shorts/)([\\w-]{11})").find(articleUrl)?.groupValues?.get(1) ?: return
-        val json = withContext(Dispatchers.IO) { java.net.URL("https://sponsor.ajay.app/api/skipSegments?videoID=$vid&categories=[%22sponsor%22,%22selfpromo%22,%22interaction%22]").readText() }
+        val json = withContext(Dispatchers.IO) {
+            val conn = (java.net.URL("https://sponsor.ajay.app/api/skipSegments?videoID=$vid&categories=[%22sponsor%22,%22selfpromo%22,%22interaction%22]").openConnection() as java.net.HttpURLConnection)
+                .apply { connectTimeout = 10_000; readTimeout = 15_000; requestMethod = "GET" }
+            conn.inputStream.use { stream ->
+                val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+                while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+                    if (total > 256_000) throw java.io.IOException("SponsorBlock response too large"); out.write(buf, 0, n) }
+                out.toString("UTF-8") } }
             sponsorSegments = Regex("\"segment\"\\s*:\\s*\\[\\s*([0-9.]+)\\s*,\\s*([0-9.]+)\\s*\\]").findAll(json).map { (it.groupValues[1].toDouble() * 1000).toLong() to (it.groupValues[2].toDouble() * 1000).toLong() }.toList()
         } catch (_: Exception) {}
     }

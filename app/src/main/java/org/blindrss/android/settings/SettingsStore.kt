@@ -160,7 +160,9 @@ class SettingsStore(private val ctx: Context) {
     suspend fun setSyncInterval(v: Int) { ctx.ds.edit { it[SYNC_INTERVAL_MIN] = v } }
     suspend fun setNotify(v: Boolean) { ctx.ds.edit { it[NOTIFY_NEW] = v } }
     // Per-provider saved accounts, so switching providers keeps each login.
-    data class Account(val url: String = "", val user: String = "", val secret: String = "", val appId: String = "", val appKey: String = "", val refresh: String = "")
+    data class Account(val url: String = "", val user: String = "", val secret: String = "", val appId: String = "", val appKey: String = "", val refresh: String = "") {
+        override fun toString(): String = "Account(url=$url, user=$user, secret=[REDACTED], appId=$appId, appKey=[REDACTED], refresh=[REDACTED])"
+    }
     private fun acctKey(t: ProviderType, f: String) = stringPreferencesKey("acct_${t.name}_$f")
     suspend fun account(t: ProviderType): Account { val p = ctx.ds.data.first()
         fun dec(k: String): String { val v = p[acctKey(t, k)] ?: ""; return if (v.isEmpty()) "" else decrypt(v) }

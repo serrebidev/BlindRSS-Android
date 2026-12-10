@@ -41,7 +41,11 @@ object YouTubeInnertube {
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         http.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
-            return JSONObject(r.body?.string() ?: "{}")
+            val stream = r.body?.byteStream() ?: return JSONObject("{}")
+            val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+            while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+                if (total > 4_000_000) throw java.io.IOException("YouTube response too large"); out.write(buf, 0, n) }
+            return JSONObject(out.toString("UTF-8"))
         }
     }
 

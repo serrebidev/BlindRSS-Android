@@ -49,9 +49,18 @@ object Dlna {
         } catch (_: Exception) {} finally { try { lock?.release() } catch (_: Exception) {} }
         found.values.toList()
     }
+    // Streamed bounded body read for renderer-supplied responses (a hostile
+    // or broken device on the LAN must not force an unbounded allocation).
+    private fun boundedText(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        val stream = body?.byteStream() ?: return ""
+        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0
+        while (true) { val n = stream.read(buf); if (n < 0) break; total += n
+            if (total > maxBytes) throw java.io.IOException("Response too large"); out.write(buf, 0, n) }
+        return out.toString("UTF-8")
+    }
     private fun describe(location: String): DlnaDevice? {
         return try {
-            val xml = http.newCall(Request.Builder().url(location).build()).execute().use { it.body?.string() ?: "" }
+            val xml = http.newCall(Request.Builder().url(location).build()).execute().use { boundedText(it.body, 1_000_000) }
             val name = Regex("<friendlyName>([^<]+)</friendlyName>").find(xml)?.groupValues?.get(1) ?: "DLNA device"
             val services = Regex("<service>([\\s\\S]*?)</service>").findAll(xml).toList()
             var control: String? = null
@@ -68,7 +77,7 @@ object Dlna {
         return try { http.newCall(Request.Builder().url(controlUrl)
             .header("SOAPACTION", "\"$SERVICE#$action\"")
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .post(body.toRequestBody("text/xml".toMediaType())).build()).execute().use { r -> if (r.isSuccessful) r.body?.string() else null } } catch (_: Exception) { null }
+            .post(body.toRequestBody("text/xml".toMediaType())).build()).execute().use { r -> if (r.isSuccessful) boundedText(r.body, 1_000_000) else null } } catch (_: Exception) { null }
     }
     private fun soap(controlUrl: String, action: String, args: String): Boolean = soapRaw(controlUrl, action, args) != null
 

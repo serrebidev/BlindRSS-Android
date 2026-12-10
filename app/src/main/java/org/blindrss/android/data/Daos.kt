@@ -39,6 +39,10 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     // keep episodes older than the window, and trimming them straight back
     // out would make every scan pointless.
     @Query("DELETE FROM articles WHERE isFavorite = 0 AND instr(labels, '__archive') = 0 AND date > 0 AND date < :cutoff") suspend fun deleteOlderThan(cutoff: Long)
+    // Retention as applied by trimFeeds: the signed-in YouTube recommendations
+    // feed (reserved blindrss-yt-recs:// address) is a managed snapshot, never
+    // retention-deleted; its rows would otherwise reappear unread at next sync.
+    @Query("DELETE FROM articles WHERE isFavorite = 0 AND instr(labels, '__archive') = 0 AND date > 0 AND date < :cutoff AND feedId NOT IN (SELECT id FROM feeds WHERE url LIKE 'blindrss-yt-recs://%')") suspend fun deleteOlderThanExcludingRecs(cutoff: Long)
     @Query("UPDATE articles SET folder = :folder WHERE id = :id") suspend fun setFolder(id: String, folder: String?)
     @Query("UPDATE articles SET folder = :newName WHERE folder = :oldName") suspend fun renameFolder(oldName: String, newName: String?)
     @Query("SELECT DISTINCT folder FROM articles WHERE folder IS NOT NULL") suspend fun distinctFolders(): List<String>

@@ -18,7 +18,15 @@ object Takeout {
             while (entry != null) {
                 val name = entry.name.lowercase()
                 if (!entry.isDirectory && entry.size != 0L) {
-                    val text = try { String(zip.readBytes(), Charsets.UTF_8) } catch (_: Exception) { "" }
+                    // Bounded streamed entry read: a zip-bomb entry must not
+                    // expand without limit into memory (16 MB cap; an
+                    // oversized entry is skipped, parsing continues).
+                    val text = try {
+                        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192); var total = 0; var over = false
+                        while (true) { val n = zip.read(buf); if (n < 0) break; total += n
+                            if (total > 16_000_000) { over = true; break }; out.write(buf, 0, n) }
+                        if (over) "" else out.toString("UTF-8")
+                    } catch (_: Exception) { "" }
                     when {
                         name.endsWith("subscriptions.csv") || name.endsWith("channel.csv") ->
                             add(csvEntries(text, "channel id", "channel title", "https://www.youtube.com/feeds/videos.xml?channel_id={id}"))

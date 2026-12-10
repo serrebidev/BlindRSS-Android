@@ -103,6 +103,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setRead(a: ArticleEntity, read: Boolean) { viewModelScope.launch { try { repo.articles.setRead(a.id, read); repo.pushRead(a, read); announce(if (read) "Marked read: ${a.title}" else "Marked unread: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not mark ${a.title}") } } }
     fun toggleFavorite(a: ArticleEntity) { viewModelScope.launch { try { repo.articles.setFavorite(a.id, !a.isFavorite); repo.pushFavorite(a, !a.isFavorite); announce(if (!a.isFavorite) "Favorited: ${a.title}" else "Removed favorite: ${a.title}") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("Could not change favorite for ${a.title}") } } }
     fun deleteArticle(a: ArticleEntity) { viewModelScope.launch { try { repo.deleteArticle(a)
+        if (repo.settings.deleteBehaviour.first() != "MOVE") { try { player.removeArticle(a.id); Downloads.delete(repo, a.id) } catch (_: Exception) {} }
         announce(when (repo.settings.deleteBehaviour.first()) {
             "PERMANENT" -> "Deleted permanently: ${a.title}. It cannot be undone."
             "MOVE" -> "Moved: ${a.title} to ${repo.settings.deleteMoveTarget.first().ifBlank { "Uncategorized" }}."
