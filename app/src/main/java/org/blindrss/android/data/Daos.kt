@@ -26,14 +26,14 @@ import kotlinx.coroutines.flow.Flow
 // articles exhausted the 256 MB heap. Anything that needs the text loads the article by id (byId / observeById).
 const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(description, 1, 300) AS description, date, author, isRead, isFavorite, mediaUrl, mediaType, remoteId, chaptersUrl, labels, folder"
 @Dao interface ArticleDao {
-    @Query("SELECT $LIST_COLUMNS FROM articles ORDER BY date DESC") fun observeAll(): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isRead = 0 ORDER BY date DESC") fun observeUnread(): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isRead = 1 ORDER BY date DESC") fun observeRead(): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isFavorite = 1 ORDER BY date DESC") fun observeFavorites(): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE mediaUrl IS NOT NULL ORDER BY date DESC") fun observePodcasts(): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE feedId = :feedId ORDER BY date DESC") fun observeByFeed(feedId: Long): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' OR content LIKE '%' || :q || '%' OR description LIKE '%' || :q || '%' ORDER BY date DESC") fun search(q: String): Flow<List<ArticleEntity>>
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ORDER BY date DESC") fun searchTitles(q: String): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles ORDER BY date DESC, id") fun observeAll(): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isRead = 0 ORDER BY date DESC, id") fun observeUnread(): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isRead = 1 ORDER BY date DESC, id") fun observeRead(): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE isFavorite = 1 ORDER BY date DESC, id") fun observeFavorites(): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE mediaUrl IS NOT NULL AND mediaUrl != '' ORDER BY date DESC, id") fun observePodcasts(): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE feedId = :feedId ORDER BY date DESC, id") fun observeByFeed(feedId: Long): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\' OR content LIKE '%' || :q || '%' ESCAPE '\' OR description LIKE '%' || :q || '%' ESCAPE '\' ORDER BY date DESC, id") fun search(q: String): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE title LIKE '%' || :q || '%' ESCAPE '\' ORDER BY date DESC, id") fun searchTitles(q: String): Flow<List<ArticleEntity>>
     // Age retention: drop non-favorites older than the cutoff. Recovered
     // archive episodes (__archive) are exempt: recovery exists precisely to
     // keep episodes older than the window, and trimming them straight back
@@ -61,12 +61,16 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Query("SELECT * FROM articles WHERE isRead = 0 AND remoteId IS NOT NULL") suspend fun unreadRemote(): List<ArticleEntity>
     @Query("SELECT * FROM articles WHERE isRead = 0 AND id != :exclude ORDER BY date DESC LIMIT 1") suspend fun nextUnread(exclude: String): ArticleEntity?
     @Query("UPDATE articles SET isRead = 1 WHERE id IN (:ids)") suspend fun markRead(ids: List<String>)
+    // Bulk read/favorite set-state (issue #16): explicit target value, never a
+    // toggle; returns affected rows. Callers chunk ids (see chunkIds).
+    @Query("UPDATE articles SET isRead = :read WHERE id IN (:ids)") suspend fun setReadBulk(ids: List<String>, read: Boolean): Int
+    @Query("UPDATE articles SET isFavorite = :fav WHERE id IN (:ids)") suspend fun setFavoriteBulk(ids: List<String>, fav: Boolean): Int
     // Unread, newer than since, not yet tried for offline text (no __fulltext or __fulltext_none label), no media.
     @Query("SELECT * FROM articles WHERE isRead = 0 AND url != '' AND mediaUrl IS NULL AND date > :since AND instr(labels, '__fulltext') = 0 ORDER BY date DESC LIMIT :n") suspend fun offlineCandidates(n: Int, since: Long): List<ArticleEntity>
     @Query("UPDATE articles SET content = :content, labels = :labels WHERE id = :id") suspend fun setContent(id: String, content: String, labels: String)
     @Query("SELECT COUNT(*) FROM articles WHERE isRead = 0") fun unreadCount(): Flow<Int>
     @Query("SELECT COUNT(*) FROM articles WHERE feedId = :feedId") suspend fun countByFeed(feedId: Long): Int
-    @Query("SELECT $LIST_COLUMNS FROM articles WHERE CASE :field WHEN 'content' THEN content WHEN 'author' THEN author ELSE title END LIKE '%' || :value || '%' ORDER BY date DESC") fun smartMatch(field: String, value: String): Flow<List<ArticleEntity>>
+    @Query("SELECT $LIST_COLUMNS FROM articles WHERE CASE :field WHEN 'content' THEN content WHEN 'author' THEN author ELSE title END LIKE '%' || :value || '%' ESCAPE '\' ORDER BY date DESC, id") fun smartMatch(field: String, value: String): Flow<List<ArticleEntity>>
     @Query("SELECT * FROM articles WHERE feedId = :feedId") suspend fun byFeed(feedId: Long): List<ArticleEntity>
     @Query("UPDATE articles SET id = :to WHERE id = :from") suspend fun rekey(from: String, to: String)
 }
@@ -97,6 +101,7 @@ const val LIST_COLUMNS = "id, feedId, title, url, '' AS content, substr(descript
     @Insert suspend fun insertCategory(c: CategoryEntity)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun upsertPlayback(p: PlaybackStateEntity)
     @Query("SELECT * FROM playback_state WHERE articleId = :id") suspend fun playback(id: String): PlaybackStateEntity?
+    @Query("DELETE FROM playback_state WHERE articleId = :id") suspend fun deletePlayback(id: String)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insertDownload(d: DownloadEntity)
     @Query("SELECT * FROM downloads WHERE articleId = :id") suspend fun download(id: String): DownloadEntity?
     @Query("DELETE FROM downloads WHERE articleId = :id") suspend fun deleteDownload(id: String)
