@@ -151,6 +151,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateYtdl(cb: (String) -> Unit) { viewModelScope.launch { cb(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { try { Ytdl.updateNow(getApplication()) } catch (e: Exception) { "yt-dlp: ${e.message}" } }) } }
     fun ytdlVersion(cb: (String) -> Unit) { viewModelScope.launch { cb(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { try { Ytdl.version(getApplication()) } catch (e: Exception) { "unknown" } }) } }
     fun download(a: ArticleEntity) { viewModelScope.launch { try { Downloads.enqueue(getApplication(), a); announce("Downloading: ${a.title}. Progress is in the notification.") } catch (e: Exception) { announce("Download failed: ${e.message}") } } }
+    // Download As: the formats this item can actually produce on this device,
+    // plus an honest note for anything unavailable. No network needed.
+    fun downloadOptions(a: ArticleEntity, cb: (List<org.blindrss.android.playback.DownloadPreset>, String?) -> Unit) {
+        val (options, note) = org.blindrss.android.playback.DownloadFormats.optionsFor(
+            a.mediaUrl, a.mediaType, Ytdl.supported(),
+            a.mediaUrl == null && (org.blindrss.android.feed.YoutubeText.isVideoUrl(a.url) || Ytdl.supported() || org.blindrss.android.feed.MediaSites.isPlayablePage(a.url)))
+        cb(options, note)
+    }
+    fun downloadAs(a: ArticleEntity, presetId: String) { viewModelScope.launch { try {
+        val preset = org.blindrss.android.playback.DownloadFormats.preset(presetId)
+        Downloads.enqueue(getApplication(), a, preset.id)
+        announce("Downloading ${preset.label}: ${a.title}. Progress is in the notification.")
+    } catch (e: Exception) { announce("Download failed: ${e.message}") } } }
+    // Async download failures (expired stream, no space, server refusal)
+    // arrive through Downloads.failures; announce each new one once.
+    private var lastDownloadFailure = ""
+    init { viewModelScope.launch { Downloads.failures.collect { val m = it.lastOrNull().orEmpty()
+        if (m.isNotEmpty() && m != lastDownloadFailure) { lastDownloadFailure = m; announce(m) } } } }
     // Whole-category actions use the unplayed (unread) episodes of its feeds, newest first.
     private suspend fun categoryEpisodes(feeds: List<FeedEntity>) = feeds.flatMap { repo.articles.observeByFeed(it.id).first() }.filter { !it.isRead && canPlay(it) }.sortedByDescending { it.date }
     fun playCategory(name: String, feeds: List<FeedEntity>) { viewModelScope.launch {
@@ -272,15 +290,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun exchangeOAuth(code: String) { viewModelScope.launch { try { announce(repo.exchangeInoreaderCode(code)); val s = repo.syncProvider(); announce(s) } catch (e: Exception) { announce("Inoreader connect failed: ${e.message}") } } }
     val castDevices = MutableStateFlow<List<org.blindrss.android.cast.DlnaDevice>>(emptyList())
     var castTarget: org.blindrss.android.cast.DlnaDevice? = null
+    // Handoff state: local playback pauses only on receiver confirmation.
+    private val castMachine = org.blindrss.android.cast.HandoffMachine()
     fun discoverCast(ctx: android.content.Context) { viewModelScope.launch { try { announce("Searching for DLNA renderers"); castDevices.value = org.blindrss.android.cast.Dlna.discover(ctx); announce("Found ${castDevices.value.size} DLNA devices") } catch (e: Exception) { org.blindrss.android.CrashLog.record(getApplication(), e); announce("DLNA search failed: ${e.message}") } } }
-    // Google Cast session start: hand it whatever is playing locally.
+    // A URL the receiver can fetch: the feed enclosure, or a resolved stream
+    // for pages (InnerTube/yt-dlp audio). Null when neither exists.
+    private suspend fun castableUrl(a: ArticleEntity): String? {
+        a.mediaUrl?.let { return it }
+        return try { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Ytdl.audioFormatBlocking(getApplication(), a.url).url } } catch (_: Exception) { null }
+    }
+    private fun castPositionLabel(ms: Long): String = "${ms / 1000} seconds in"
+    // Google Cast session start: hand it whatever is playing locally, at the
+    // current position. Local audio pauses only when the receiver confirms.
     fun castToGoogleCast(session: com.google.android.gms.cast.framework.CastSession) { viewModelScope.launch {
         val id = player.currentId() ?: return@launch announce("Nothing playing to cast")
         val a = repo.articles.byId(id) ?: return@launch announce("Nothing playing to cast")
-        val url = a.mediaUrl ?: return@launch announce("Current article has no direct media to cast")
-        val ok = try { org.blindrss.android.cast.GoogleCast.load(session, url, a.title, org.blindrss.android.cast.GoogleCast.contentTypeFor(url, a.mediaType)) } catch (_: Exception) { false }
-        if (ok) { player.exo.pause(); announce("Casting ${a.title}") } else announce("Cast failed") } }
-    fun castCurrent(device: org.blindrss.android.cast.DlnaDevice) { viewModelScope.launch { val id = player.currentId() ?: return@launch announce("Nothing playing to cast"); val a = repo.articles.byId(id) ?: return@launch announce("Nothing playing to cast"); val url = a.mediaUrl ?: return@launch announce("Current article has no media"); val ok = try { org.blindrss.android.cast.Dlna.play(device, url, a.title) } catch (_: Exception) { false }; castTarget = device; player.exo.pause(); announce(if (ok) "Casting ${a.title} to ${device.name}" else "Cast failed to ${device.name}") } }
+        val url = castableUrl(a) ?: return@launch announce("Current article has no media a receiver can play. Feed enclosures and resolved streams can cast.")
+        val startMs = player.position(); val autoplay = player.playing.value
+        castMachine.submitted(true)
+        when (val outcome = org.blindrss.android.cast.GoogleCast.loadConfirmed(session, url, a.title,
+            org.blindrss.android.cast.GoogleCast.contentTypeFor(url, a.mediaType), startMs, autoplay)) {
+            is org.blindrss.android.cast.GoogleCast.LoadOutcome.Confirmed -> {
+                castMachine.confirmed()
+                player.attachRemote(org.blindrss.android.cast.GoogleRemotePlayer(outcome.client))
+                if (castMachine.localShouldPause) player.exo.pause()
+                announce("Casting ${a.title} to Chromecast from ${castPositionLabel(startMs)}")
+            }
+            is org.blindrss.android.cast.GoogleCast.LoadOutcome.Failed -> {
+                castMachine.failed()
+                announce("Cast failed: ${outcome.reason}. Local playback is unchanged.")
+            }
+        } } }
+    // A resumed Cast session re-attaches the remote controls without reloading.
+    fun reattachGoogleCast(session: com.google.android.gms.cast.framework.CastSession) {
+        val client = session.remoteMediaClient ?: return
+        if (player.remotePlayer == null) return
+        player.attachRemote(org.blindrss.android.cast.GoogleRemotePlayer(client))
+        castMachine.confirmed()
+    }
+    fun onGoogleCastEnded() {
+        if (player.remotePlayer == null) return
+        endCast(resumeLocal = true)
+    }
+    fun onCastFailed(message: String) {
+        castMachine.failed()
+        announce("$message. Local playback is unchanged.")
+    }
+    // Stop the receiver and bring playback back here at the receiver's position.
+    fun stopCastAndResume() { endCast(resumeLocal = true) }
+    private fun endCast(resumeLocal: Boolean) {
+        val r = player.remotePlayer ?: return
+        val pos = r.positionMs(); val wasPlaying = r.isPlaying()
+        runCatching { r.stopReceiver() }
+        player.detachRemote()
+        castMachine.ended(); castTarget = null
+        if (resumeLocal) {
+            if (pos > 0) player.seekTo(pos)
+            if (wasPlaying) player.exo.play()
+            announce("Casting stopped. Playback resumed here from ${castPositionLabel(pos)}.")
+        }
+    }
+    fun castCurrent(device: org.blindrss.android.cast.DlnaDevice) { viewModelScope.launch {
+        val id = player.currentId() ?: return@launch announce("Nothing playing to cast")
+        val a = repo.articles.byId(id) ?: return@launch announce("Nothing playing to cast")
+        val url = castableUrl(a) ?: return@launch announce("Current article has no media a receiver can play.")
+        val startMs = player.position(); val autoplay = player.playing.value
+        castMachine.submitted(true)
+        val ok = try { org.blindrss.android.cast.Dlna.playConfirmed(device, url, a.title,
+            org.blindrss.android.cast.GoogleCast.contentTypeFor(url, a.mediaType), startMs, autoplay) } catch (_: Exception) { false }
+        if (ok && org.blindrss.android.cast.mayPauseLocal(true, ok)) {
+            castMachine.confirmed()
+            castTarget = device
+            player.attachRemote(org.blindrss.android.cast.DlnaRemotePlayer(device, viewModelScope))
+            if (castMachine.localShouldPause) player.exo.pause()
+            announce("Casting ${a.title} to ${device.name} from ${castPositionLabel(startMs)}")
+        } else {
+            castMachine.failed()
+            announce("Cast failed to ${device.name}. Local playback is unchanged.")
+        } } }
     fun searchDirectory(q: String, cb: (List<org.blindrss.android.feed.SearchHit>) -> Unit) { viewModelScope.launch { try { cb(org.blindrss.android.feed.DiscoverySearch.search(q)) } catch (e: Exception) { announce("Directory search failed: ${e.message}"); cb(emptyList()) } } }
     // One-time import files pushed to the app's external files dir (desktop account migration).
     fun runStartupImports(ctx: android.content.Context) { viewModelScope.launch {

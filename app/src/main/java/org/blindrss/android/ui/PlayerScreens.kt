@@ -31,6 +31,8 @@ private fun spoken(ms: Long): String { val s = ms / 1000; val h = s / 3600; val 
 fun MiniPlayer(nav: NavController, vm: AppViewModel) {
     val ctx = LocalContext.current
     val title by vm.player.title.collectAsState(); val playing by vm.player.playing.collectAsState()
+    val casting by vm.player.casting.collectAsState()
+    val shownPlaying = if (casting) vm.player.remotePlayer?.isPlaying() == true else playing
     val seekMs by vm.player.seekMs.collectAsState()
     val seekSecs = seekMs / 1000
     val route = nav.currentBackStackEntryAsState().value?.destination?.route
@@ -38,12 +40,12 @@ fun MiniPlayer(nav: NavController, vm: AppViewModel) {
     Surface(tonalElevation = 3.dp, shadowElevation = 3.dp) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).clickable(onClickLabel = "open player", role = Role.Button) { nav.navigate("player") }
-                .semantics(mergeDescendants = true) { contentDescription = "Now playing: $title. ${if (playing) "Playing" else "Paused"}" }.padding(vertical = 10.dp)) {
+                .semantics(mergeDescendants = true) { contentDescription = "Now playing: $title. ${if (shownPlaying) "Playing" else "Paused"}" }.padding(vertical = 10.dp)) {
                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                Text(if (playing) "Playing" else "Paused", style = MaterialTheme.typography.labelSmall)
+                Text(if (shownPlaying) "Playing" else "Paused", style = MaterialTheme.typography.labelSmall)
             }
             IconButton(onClick = { vm.player.back() }, Modifier.semantics { contentDescription = "Back $seekSecs seconds" }) { Icon(Icons.Filled.Replay10, null) }
-            IconButton(onClick = { vm.player.toggle() }, Modifier.semantics { contentDescription = if (playing) "Pause" else "Play" }) { Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null) }
+            IconButton(onClick = { vm.player.toggle() }, Modifier.semantics { contentDescription = if (shownPlaying) "Pause" else "Play" }) { Icon(if (shownPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, null) }
             IconButton(onClick = { vm.player.forward() }, Modifier.semantics { contentDescription = "Forward $seekSecs seconds" }) { Icon(Icons.Filled.Forward30, null) }
         }
     }
@@ -59,6 +61,7 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
     val seekMs by p.seekMs.collectAsState(); val seekSecs = seekMs / 1000
     var showJump by remember { mutableStateOf(false) }; var jumpText by remember { mutableStateOf("") }; var jumpError by remember { mutableStateOf("") }
     val sleepAt by p.sleepAt.collectAsState(); val stopAtEnd by p.stopAtEnd.collectAsState()
+    val casting by p.casting.collectAsState(); val downloadFailures by org.blindrss.android.playback.Downloads.failures.collectAsState()
     val downloads by remember { vm.repo.misc.observeDownloaded() }.collectAsState(emptyList())
     var pos by remember { mutableStateOf(0L) }; var dur by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) { while (true) { pos = p.position(); dur = p.duration(); kotlinx.coroutines.delay(500) } }
@@ -69,6 +72,8 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
         LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item { LiveAnnouncer(vm)
                 Text(title.ifBlank { "Nothing playing. Use Play on an episode." }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                if (casting) Text("Casting to a receiver. Play, pause, seek and position now control the receiver. Playback speed stays on this device.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             if (dur > 0) item {
                 Text("${clock(pos)} of ${clock(dur)}", Modifier.semantics { contentDescription = "${spoken(pos)} of ${spoken(dur)}" })
@@ -77,7 +82,7 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
             item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 IconButton(onClick = { p.previousEpisode() }, Modifier.semantics { contentDescription = ctx.getString(R.string.previous_episode) }) { Icon(Icons.Filled.SkipPrevious, null) }
                 IconButton(onClick = { p.back() }, Modifier.semantics { contentDescription = "Back $seekSecs seconds" }) { Icon(Icons.Filled.Replay10, null) }
-                FilledIconButton(onClick = { p.toggle() }, Modifier.size(56.dp).semantics { contentDescription = if (playing) "Pause" else "Play" }) { Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null) }
+                FilledIconButton(onClick = { p.toggle() }, Modifier.size(56.dp).semantics { contentDescription = if (if (casting) p.remotePlayer?.isPlaying() == true else playing) "Pause" else "Play" }) { Icon(if (if (casting) p.remotePlayer?.isPlaying() == true else playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null) }
                 IconButton(onClick = { p.forward() }, Modifier.semantics { contentDescription = "Forward $seekSecs seconds" }) { Icon(Icons.Filled.Forward30, null) }
                 IconButton(onClick = { p.nextEpisode() }, Modifier.semantics { contentDescription = ctx.getString(R.string.next_episode) }) { Icon(Icons.Filled.SkipNext, null) }
             } }
@@ -111,6 +116,7 @@ fun PlayerScreen(nav: NavController, vm: AppViewModel) {
                 ActionListItem(q.title, label, "${q.title}, $label. Double tap to play. Double tap and hold for actions.", onOpen = { p.playAt(i) },
                     actions = listOfNotNull("Play now" to { p.playAt(i) }, if (i > 0) "Move up" to { p.moveUp(i) } else null, "Remove from Up next" to { p.removeAt(i) })) }
             item { Text("Downloads", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall) }
+            downloadFailures.forEach { f -> item { Text(f, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
             if (downloads.isEmpty()) item { Text("No downloaded episodes. Use Download episode on an episode.", style = MaterialTheme.typography.bodySmall) }
             itemsIndexed(downloads, key = { _, a -> a.id }) { _, a ->
                 ActionListItem(a.title, if (a.isRead) "Played" else "Not played", "Downloaded: ${a.title}. Double tap to play. Double tap and hold for actions.", onOpen = { vm.play(a) },
@@ -145,13 +151,13 @@ private fun GoogleCastButton(vm: AppViewModel) {
     DisposableEffect(castContext) {
         val listener = object : com.google.android.gms.cast.framework.SessionManagerListener<com.google.android.gms.cast.framework.CastSession> {
             override fun onSessionStarted(session: com.google.android.gms.cast.framework.CastSession, sessionId: String) { vm.castToGoogleCast(session) }
-            override fun onSessionResumed(session: com.google.android.gms.cast.framework.CastSession, wasSuspended: Boolean) {}
-            override fun onSessionEnded(session: com.google.android.gms.cast.framework.CastSession, error: Int) {}
+            override fun onSessionResumed(session: com.google.android.gms.cast.framework.CastSession, wasSuspended: Boolean) { vm.reattachGoogleCast(session) }
+            override fun onSessionEnded(session: com.google.android.gms.cast.framework.CastSession, error: Int) { vm.onGoogleCastEnded() }
             override fun onSessionEnding(session: com.google.android.gms.cast.framework.CastSession) {}
             override fun onSessionStarting(session: com.google.android.gms.cast.framework.CastSession) {}
             override fun onSessionResuming(session: com.google.android.gms.cast.framework.CastSession, sessionId: String) {}
-            override fun onSessionResumeFailed(session: com.google.android.gms.cast.framework.CastSession, error: Int) {}
-            override fun onSessionStartFailed(session: com.google.android.gms.cast.framework.CastSession, error: Int) {}
+            override fun onSessionResumeFailed(session: com.google.android.gms.cast.framework.CastSession, error: Int) { vm.onCastFailed("Chromecast session resume failed") }
+            override fun onSessionStartFailed(session: com.google.android.gms.cast.framework.CastSession, error: Int) { vm.onCastFailed("Chromecast session failed to start") }
             override fun onSessionSuspended(session: com.google.android.gms.cast.framework.CastSession, reason: Int) {}
         }
         castContext.sessionManager.addSessionManagerListener(listener, com.google.android.gms.cast.framework.CastSession::class.java)
@@ -186,5 +192,7 @@ private fun AudioOptions(vm: AppViewModel) {
         val devices by vm.castDevices.collectAsState()
         OutlinedButton(onClick = { vm.discoverCast(ctx) }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.search_for_dlna_devices)) }
         devices.forEach { d -> ListItem(headlineContent = { Text(d.name) }, modifier = Modifier.clickable(role = Role.Button) { vm.castCurrent(d) }.semantics(mergeDescendants = true) { contentDescription = "Cast to ${d.name}" }) }
+        val castingNow by vm.player.casting.collectAsState()
+        if (castingNow) OutlinedButton(onClick = { vm.stopCastAndResume() }, Modifier.fillMaxWidth().semantics { contentDescription = "Stop casting and resume on this device" }) { Text("Stop casting and resume here") }
     }
 }
