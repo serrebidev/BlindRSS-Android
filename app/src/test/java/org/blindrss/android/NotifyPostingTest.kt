@@ -50,7 +50,7 @@ class NotifyPostingTest {
         assertEquals(3, posted.size)
         assertEquals(setOf("article-5", "article-4"), posted.map { it.tag }.filterNotNull().toSet())
         val summary = posted.first { it.id == SUMMARY_NOTIFICATION_ID }
-        assertTrue(summary.notification.extras.getBoolean(Notification.EXTRA_GROUP_SUMMARY))
+        assertTrue(summary.notification.extras.getBoolean(androidx.core.app.NotificationCompatExtras.EXTRA_GROUP_SUMMARY))
         assertEquals("5 new articles: 2 shown, 3 more",
             summary.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
     }
