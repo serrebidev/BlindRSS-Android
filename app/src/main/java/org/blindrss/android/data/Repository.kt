@@ -118,7 +118,7 @@ class Repository(val ctx: Context) {
     suspend fun refreshFeed(feed: FeedEntity, notifyOut: MutableList<NotifyItem>? = null): Int = withContext(Dispatchers.IO) {
         // The YouTube recommendations feed is refreshed from the signed-in
         // account, never by fetching its reserved address.
-        if (YouTubeAccountSync.isRecFeed(feed.url)) return@withContext refreshRecFeed()
+        if (YouTubeAccountSync.isRecFeed(feed.url)) try { return@withContext refreshRecFeed() } catch (e: Exception) { org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.FETCH, feed.title, feed.url, e); throw e }
         try { val parsed = if (MediaSites.listingKind(feed.url) != null) fetchListingFeed(feed.url) else {
                 val xml = fetchFeed(feed.url) ?: run { feeds.markSuccess(feed.id, System.currentTimeMillis(), ""); return@withContext 0 }
                 val p = try { FeedParser.parse(xml, feed.url) } catch (_: Exception) { null }
@@ -132,7 +132,7 @@ class Repository(val ctx: Context) {
             val n = saveArticles(feed, parsed.articles, notifyOut = notifyOut)
             feeds.markSuccess(feed.id, System.currentTimeMillis(), parsed.title)
             feeds.updateMeta(feed.id, parsed.title, parsed.description); n
-        } catch (e: Exception) { feeds.markFailure(feed.id, e.message, System.currentTimeMillis()); throw e }
+        } catch (e: Exception) { feeds.markFailure(feed.id, e.message, System.currentTimeMillis()); org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.FETCH, feed.title, feed.url, e); throw e }
     }
     // Feed properties. Provider feeds are renamed and moved on the server first, so the next sync keeps the change;
     // their address belongs to the server. A local feed's new address must answer with a feed before anything is saved.
@@ -351,40 +351,55 @@ class Repository(val ctx: Context) {
     // feeds are moved on the server first, flat display path; a failed
     // provider move still leaves the local branch placement, which syncWith
     // preserves against flat providers).
-    suspend fun importOpml(xml: String): Int = withContext(Dispatchers.IO) {
-        val tree = OpmlTree.parseTree(xml)
+    suspend fun importOpml(xml: String): org.blindrss.android.ImportCounts = withContext(Dispatchers.IO) {
+        val tree = try { OpmlTree.parseTree(xml) } catch (ex: Exception) {
+            org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.IMPORT, "OPML file", "", ex); throw ex }
         folders.ensureTree()
         folders.ensurePaths(OpmlTree.folderPaths(tree))
-        var n = 0
+        var imported = 0; var alreadyPresent = 0; var failed = 0
         for (e in OpmlTree.flatten(tree)) {
             try {
                 val target = FolderPath.canonical(e.category)
                 val existing = feeds.byUrl(e.xmlUrl) ?: feeds.byUrl(FeedDiscovery.normalizeInput(e.xmlUrl))
                 if (existing != null) {
+                    var moved = false
                     if (existing.category != target) {
                         existing.remoteId?.let { rid -> try {
                             buildProvider()?.updateFeed(rid, existing.title, existing.title, FolderPath.display(existing.category), FolderPath.display(target))
                         } catch (_: Exception) { } }
                         feeds.update(existing.copy(category = target))
                         folders.ensurePath(FolderPath.decode(target))
+                        moved = true
                     }
-                    n++
+                    alreadyPresent++
+                    org.blindrss.android.RssLog.log(ctx, org.blindrss.android.RssLogCategory.IMPORT, existing.title.ifBlank { e.title }, e.xmlUrl,
+                        if (moved) "Already subscribed; moved to ${FolderPath.display(target)}" else "Already subscribed", success = true)
                 } else {
                     // addFeed resolves the address first, so an already-known
                     // feed can surface here instead; move it like the direct
                     // lookup above (import is a reorganization, not a no-op).
                     val added = addFeed(e.xmlUrl, target, syncAfter = false)
                     if (added.category != target) feeds.update(added.copy(category = target))
-                    n++
+                    imported++
+                    org.blindrss.android.RssLog.log(ctx, org.blindrss.android.RssLogCategory.IMPORT, added.title.ifBlank { e.title }, e.xmlUrl, "Imported", success = true)
                 }
-            } catch (_: Exception) { }
+            } catch (ex: Exception) {
+                failed++
+                org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.IMPORT, e.title, e.xmlUrl, ex)
+            }
         }
-        if (n > 0) try { syncProvider() } catch (_: Exception) {}
-        n }
+        val counts = org.blindrss.android.ImportCounts(imported, alreadyPresent, failed)
+        if (counts.imported + counts.alreadyPresent > 0) try { syncProvider() } catch (_: Exception) {}
+        counts }
     // YouTube Takeout ZIP: subscriptions, playlists and watched channels
     // become subscriptions in the YouTube category.
     suspend fun importTakeout(zipBytes: ByteArray): Int { var n = 0
-        for (e in Takeout.feedEntries(zipBytes)) { try { if (feeds.byUrl(FeedDiscovery.normalizeInput(e.feedUrl)) == null && feeds.byUrl(e.feedUrl) == null) { addFeed(e.feedUrl, "YouTube", syncAfter = false); n++ } } catch (_: Exception) {} }
+        for (e in Takeout.feedEntries(zipBytes)) { try {
+            if (feeds.byUrl(FeedDiscovery.normalizeInput(e.feedUrl)) == null && feeds.byUrl(e.feedUrl) == null) {
+                val added = addFeed(e.feedUrl, "YouTube", syncAfter = false); n++
+                org.blindrss.android.RssLog.log(ctx, org.blindrss.android.RssLogCategory.IMPORT, added.title.ifBlank { e.title }, e.feedUrl, "Imported from YouTube Takeout", success = true)
+            } else org.blindrss.android.RssLog.log(ctx, org.blindrss.android.RssLogCategory.IMPORT, e.title, e.feedUrl, "Already subscribed", success = true)
+        } catch (ex: Exception) { org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.IMPORT, e.title, e.feedUrl, ex) } }
         return n }
     // Podcast archive: recover episodes from Wayback snapshots of this feed,
     // into the ordinary feed, already read and quiet (ArchiveRecovery.markRecovered).
@@ -747,14 +762,14 @@ class Repository(val ctx: Context) {
         val mp3 = when { Id3Notes.isMp3(a.url, null) -> a.url; a.url.isBlank() && Id3Notes.isMp3(a.mediaUrl, a.mediaType) -> a.mediaUrl; else -> null }
         if (mp3 != null) { val ua = identity().first
             return withContext(Dispatchers.IO) { Id3Notes.fetch(http, mp3, ua) }?.let { Id3Notes.toHtml(it) }
-                ?: throw java.io.IOException("This episode has no web page or show notes to read") }
+                ?: run { val err = java.io.IOException("This episode has no web page or show notes to read"); org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.FULL_TEXT, a.title, mp3, err); throw err } }
         // Blocked (HTTP error or bot check) or unreadable: desktop fallback chain.
         var fetchError: Exception? = null
         val html = try { fetchArticleHtml(a.url).also { if (FetchFallbacks.looksGated(it)) throw java.io.IOException("The site answered with a bot check") } } catch (e: Exception) { fetchError = e; null }
         var extracted = html?.let { FullText.extract(it, a.url) } ?: ""
         if (FullText.plainLength(extracted) < 200) { val ua = identity().first
             withContext(Dispatchers.IO) { FetchFallbacks.recover(http, a.url, ua) }?.let { if (FullText.plainLength(it) > FullText.plainLength(extracted)) extracted = it } }
-        if (FullText.plainLength(extracted) < 200) throw fetchError ?: java.io.IOException("Could not extract article text from this page")
+        if (FullText.plainLength(extracted) < 200) { val err = fetchError ?: java.io.IOException("Could not extract article text from this page"); org.blindrss.android.RssLog.logFailure(ctx, org.blindrss.android.RssLogCategory.FULL_TEXT, a.title, a.url, err); throw err }
         return extracted
     }
     private suspend fun fetchArticleHtml(url: String): String = withContext(Dispatchers.IO) {

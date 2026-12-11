@@ -143,7 +143,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun purgeAllDeleted() { viewModelScope.launch { repo.purgeAllDeletedArticles(); announce("All deleted articles purged") } }
     fun markAllRead() { viewModelScope.launch { repo.markAllRead(); announce("All articles marked read") } }
     fun markFeedRead(f: FeedEntity) { viewModelScope.launch { repo.markFeedRead(f); announce("Marked all read in ${f.title}") } }
-    fun importOpml(xml: String) { viewModelScope.launch { try { val n = repo.importOpml(xml); announce("Imported $n feeds from OPML") } catch (e: Exception) { announce("OPML import failed: ${e.message}") } } }
+    fun importOpml(xml: String) { viewModelScope.launch { try { val counts = repo.importOpml(xml); announce(counts.completionMessage()) } catch (e: Exception) { announce("OPML import failed: ${e.message}") } } }
     fun importTakeout(bytes: ByteArray) { viewModelScope.launch { try { val n = repo.importTakeout(bytes); announce("Imported $n subscriptions from YouTube Takeout") } catch (e: Exception) { announce("Takeout import failed: ${e.message}") } } }
     // YouTube account sign-in (device-code flow): Idle / Waiting(code) /
     // Working / Failed(message). Signed-in state itself lives in settings.
@@ -444,7 +444,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 try { announce(repo.syncProvider()) } catch (e: Exception) { announce("Account imported. Sync failed: ${e.message}") }
             }
             val opmlFile = java.io.File(dir, "blindrss-feeds.opml")
-            if (opmlFile.exists()) { val n = repo.importOpml(opmlFile.readText()); opmlFile.delete(); if (n > 0) announce("Imported $n local feeds") }
+            if (opmlFile.exists()) { val counts = repo.importOpml(opmlFile.readText()); opmlFile.delete(); if (counts.handled > 0) announce(counts.completionMessage()) }
         } catch (e: Exception) { announce("Import failed: ${e.message}") }
     } }
     // ---- Library backup and restore (issue #15) ----

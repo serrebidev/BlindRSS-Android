@@ -33,7 +33,10 @@ profile, or a GitHub repository (which follows its releases). Discovery
 finds the feed behind a website automatically. You can also import an OPML
 file, export your subscriptions as OPML, or search podcast and people
 directories: Apple Podcasts, gPodder, Feedsearch, Mastodon, Bluesky, and
-PieFed.
+PieFed. If any feeds in an import fail, the import result says how many
+succeeded and how many failed, and the RSS Log (Settings, About, RSS Log)
+records every feed with the reason it failed. Addresses there have
+passwords and tokens removed.
 
 Discover News Sources searches publishers by name, topic, or website, and
 browses by category, country, and language, including local news for a city

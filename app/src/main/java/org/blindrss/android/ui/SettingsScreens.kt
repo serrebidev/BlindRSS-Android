@@ -343,6 +343,9 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                         val url = org.blindrss.android.ReportIssue.url(summary, details, "BlindRSS $version on $device")
                         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                     } }
+                item {
+                    ListItem(headlineContent = { Text("RSS Log") }, supportingContent = { Text("Import results and feed refresh failures, with the reason each feed failed. Open it to read, copy or clear it.") }, modifier = Modifier.semantics(mergeDescendants = true) {})
+                    WideButton("View RSS log") { nav.navigate("rsslog") } }
                 item { val crash = remember { org.blindrss.android.CrashLog.read(ctx) }
                     if (crash.isNotEmpty()) {
                         ListItem(headlineContent = { Text("Crash report") }, supportingContent = { Text("BlindRSS crashed and saved a report. Open it to read or share it.") }, modifier = Modifier.semantics(mergeDescendants = true) {})
@@ -358,6 +361,64 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                 item { Status(status) }
             } }
     }
+}
+
+// Settings > About > RSS Log: structured import/fetch/full-text results
+// (RssLog), newest first. Each entry is one merged TalkBack stop reading
+// time, category, feed, address and message. Copy/share export the same
+// plain text; clear asks first.
+@Composable
+fun RssLogScreen(nav: NavController, vm: AppViewModel) {
+    val ctx = LocalContext.current
+    var entries by remember { mutableStateOf(org.blindrss.android.RssLog.read(ctx)) }
+    var filter by remember { mutableStateOf<org.blindrss.android.RssLogCategory?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
+    fun stamp(ts: Long) = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(ts))
+    val shown = org.blindrss.android.RssLog.filtered(entries, filter)
+    SettingsPage("RSS Log", nav, vm) {
+        item { Note("Import results, feed refresh failures and full-text failures, newest first. Feed addresses have passwords and tokens removed, so the log is safe to copy or share.") }
+        item { Choices("Filter by category", listOf(
+            null to "All", org.blindrss.android.RssLogCategory.IMPORT to "Import",
+            org.blindrss.android.RssLogCategory.FETCH to "Fetch",
+            org.blindrss.android.RssLogCategory.FULL_TEXT to "Full text"), filter) { filter = it } }
+        if (entries.isEmpty()) {
+            item { Note("RSS log is empty") }
+        } else {
+            item { WideButton("Copy RSS log") {
+                val text = org.blindrss.android.RssLog.exportText(entries) { stamp(it) }
+                try {
+                    val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("RSS log", text))
+                    vm.announce("RSS log copied")
+                } catch (_: Exception) { vm.announce("Could not copy the RSS log") }
+            } }
+            item { WideButton("Share RSS log") {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, org.blindrss.android.RssLog.exportText(entries) { stamp(it) })
+                try { ctx.startActivity(Intent.createChooser(send, "Share RSS log").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+            } }
+            item { WideButton("Clear RSS log") { confirmClear = true } }
+            if (shown.isEmpty()) item { Note("No entries in this category.") }
+            items(shown) { e ->
+                ListItem(
+                    headlineContent = { Text(e.feedTitle) },
+                    supportingContent = { Text(buildString {
+                        append("${e.category.label} ${if (e.success) "succeeded" else "failed"}. ${stamp(e.timestampMs)}")
+                        if (e.message.isNotEmpty()) append(". ${e.message}")
+                        if (e.url.isNotEmpty()) append(". ${e.url}")
+                    }) },
+                    modifier = Modifier.semantics(mergeDescendants = true) {
+                        contentDescription = org.blindrss.android.RssLog.spokenLabel(e, stamp(e.timestampMs))
+                    })
+            }
+        }
+    }
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("Clear the RSS log?") },
+        text = { Text("All recorded import and refresh results will be deleted. This cannot be undone.") },
+        confirmButton = { TextButton({ confirmClear = false; org.blindrss.android.RssLog.clear(ctx); entries = emptyList(); vm.announce("RSS log cleared") }) { Text("Clear log") } },
+        dismissButton = { TextButton({ confirmClear = false }) { Text(stringResource(R.string.cancel)) } })
 }
 
 // Settings > About > Crash report: the uncaught exceptions CrashLog
