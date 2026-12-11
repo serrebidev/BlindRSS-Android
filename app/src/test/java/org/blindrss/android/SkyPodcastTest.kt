@@ -159,7 +159,7 @@ class SkyPodcastTest {
     }
 
     @Test fun articleFallbackIndexesAreCappedAndPodcastShaped() {
-        fun item(i: Int, url: String, desc: String = "", media: String? = "https://cdn.example.com/t.jpg", type: String? = "image/jpeg") =
+        fun item(i: Int, url: String, desc: String = "Listen to the podcast episode.", media: String? = "https://cdn.example.com/t.jpg", type: String? = "image/jpeg") =
             ParsedArticle("g$i", "T$i", url, "", desc, 0, "", media, type)
         val sky = "https://news.sky.com/story/x"
         val parsed = mutableListOf(
@@ -167,11 +167,12 @@ class SkyPodcastTest {
             item(1, sky, media = "https://x.example.com/a.mp3", type = "audio/mpeg"), // already audio
             item(2, sky, desc = """<a href="https://podfollow.com/x/view">x</a>"""), // summary link resolves without a page fetch
             item(3, "https://example.com/story/x"),                                  // not Sky
-            item(4, sky, media = null, type = null)                                  // no podcast shape
+            item(4, sky, media = null, type = null),                                 // no image enclosure
+            item(12, sky, desc = "Ordinary news story with a photo.")               // plain news pays no article fetch
         )
         for (i in 5..11) parsed += item(i, sky)
-        assertEquals(listOf(0, 5, 6, 7, 8), SkyPodcast.articleFallbackIndexes(parsed))
-        assertEquals(listOf(0, 5), SkyPodcast.articleFallbackIndexes(parsed, maxFetches = 2))
+        assertEquals(listOf(0, 6, 7, 8, 9), SkyPodcast.articleFallbackIndexes(parsed))
+        assertEquals(listOf(0, 6), SkyPodcast.articleFallbackIndexes(parsed, maxFetches = 2))
         assertEquals(emptyList<Int>(), SkyPodcast.articleFallbackIndexes(parsed, maxFetches = 0))
     }
 

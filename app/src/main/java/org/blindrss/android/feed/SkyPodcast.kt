@@ -109,10 +109,12 @@ object SkyPodcast {
     const val MAX_ARTICLE_PAGE_FETCHES = 5
 
     // Indexes into a parsed batch whose article page may be fetched for a
-    // Podfollow link when the summary carries none. Podcast-shaped on Sky
-    // RSS means an image enclosure and no playable audio yet; items whose
-    // summary already links Podfollow resolve without an article fetch,
-    // and non-Sky or already-audio items never qualify. Feed order, capped.
+    // Podfollow link when the summary carries none. Ordinary Sky news also
+    // carries an image enclosure, and desktop gives it no extra requests,
+    // so the item must also say it is a podcast (title, summary, content,
+    // or address). Items whose summary already links Podfollow resolve
+    // without an article fetch, and non-Sky or already-audio items never
+    // qualify. Feed order, capped.
     fun articleFallbackIndexes(parsed: List<ParsedArticle>, maxFetches: Int = MAX_ARTICLE_PAGE_FETCHES): List<Int> {
         if (maxFetches <= 0) return emptyList()
         val out = mutableListOf<Int>()
@@ -121,6 +123,7 @@ object SkyPodcast {
             if (!isSkyNewsUrl(p.url) || isAudioMedia(p.mediaUrl, p.mediaType)) continue
             if (!isImageMedia(p.mediaUrl, p.mediaType)) continue
             if (podfollowUrl(p.content + "\n" + p.description) != null) continue
+            if ("podcast" !in (p.title + "\n" + p.description + "\n" + p.content + "\n" + p.url).lowercase()) continue
             out += idx
         }
         return out
