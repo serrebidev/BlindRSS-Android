@@ -324,7 +324,9 @@ object StructuredArticle {
             val role = t.attr("role").trim().lowercase()
             // Layout tables (presentation role, nested tables, a single column,
             // headings in cells) read as ordinary flow, cell by cell.
-            val layout = rows.isEmpty() || role == "presentation" || role == "none" || t.select("table").isNotEmpty() ||
+            // jsoup select() includes the element itself when it matches, so
+            // a nested table is any match other than t itself.
+            val layout = rows.isEmpty() || role == "presentation" || role == "none" || t.select("table").any { it !== t } ||
                 cellEls.all { it.size <= 1 } || cellEls.any { r -> r.any { it.select("h1, h2, h3, h4, h5, h6").isNotEmpty() } }
             if (layout) {
                 captionEl?.let { flow(it, ctx.copy(slot = null)) }
