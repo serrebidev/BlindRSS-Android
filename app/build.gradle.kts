@@ -10,8 +10,8 @@ android {
         applicationId = "org.blindrss.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.18.2"
+        versionCode = 32
+        versionName = "0.18.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // GitHub runners: the owner key sits outside ~/.android, so the release workflow names it.
