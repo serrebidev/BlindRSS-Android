@@ -23,7 +23,8 @@ object OpmlTree {
     private fun hardenedFactory(): DocumentBuilderFactory =
         DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = false
-            isXIncludeAware = false
+            // No isXIncludeAware = false: it is the default, and Android's setter
+            // throws UnsupportedOperationException, which broke every OPML import.
             setExpandEntityReferences(false)
             fun feature(name: String, value: Boolean) {
                 try { setFeature(name, value) } catch (_: Exception) { }
