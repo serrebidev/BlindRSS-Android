@@ -2,6 +2,7 @@ package org.blindrss.android.feed
 
 import org.blindrss.android.data.FolderPath
 import org.w3c.dom.Element
+import java.io.InputStream
 import java.io.StringReader
 import javax.xml.parsers.DocumentBuilderFactory
 import org.xml.sax.InputSource
@@ -17,6 +18,21 @@ import org.xml.sax.InputSource
 object OpmlTree {
     const val MAX_DEPTH = 16
     const val MAX_OUTLINES = 10000
+    const val MAX_IMPORT_BYTES = 16 * 1024 * 1024
+    // Android has no registered MIME type for .opml: providers report it as
+    // application/octet-stream or nothing at all, so any text/* or XML
+    // filter greys the file out in the picker (issue #17). Accept every
+    // file and judge the content instead: readImport bounds the size and
+    // parseTree refuses anything whose root element is not <opml>.
+    const val PICKER_MIME_TYPE = "*/*"
+
+    fun readImport(input: InputStream, maxBytes: Int = MAX_IMPORT_BYTES): String {
+        val bytes = ByteArray(maxBytes + 1)
+        var n = 0
+        while (n < bytes.size) { val k = input.read(bytes, n, bytes.size - n); if (k < 0) break; n += k }
+        require(n <= maxBytes) { "file is larger than ${maxBytes / (1024 * 1024)} MB, too big for an OPML subscription list" }
+        return String(bytes, 0, n, Charsets.UTF_8).removePrefix("\uFEFF")
+    }
 
     data class Node(val title: String, val xmlUrl: String?, val children: List<Node>)
 
@@ -37,6 +53,7 @@ object OpmlTree {
 
     fun parseTree(xml: String): Node {
         val doc = hardenedFactory().newDocumentBuilder().parse(InputSource(StringReader(xml)))
+        require(doc.documentElement?.tagName.equals("opml", ignoreCase = true)) { "not an OPML file" }
         var count = 0
         fun walk(e: Element, depth: Int): List<Node> {
             if (depth > MAX_DEPTH) return emptyList()

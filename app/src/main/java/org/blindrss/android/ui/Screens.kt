@@ -671,7 +671,7 @@ fun AddFeedScreen(nav: NavController, vm: AppViewModel) {
     var url by remember { mutableStateOf("") }; var cat by remember { mutableStateOf("Uncategorized") }
     val ctx = LocalContext.current
     val opmlLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) { val xml = ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""; vm.importOpml(xml) }
+        if (uri != null) try { val xml = ctx.contentResolver.openInputStream(uri)?.use { org.blindrss.android.feed.OpmlTree.readImport(it) } ?: throw IllegalStateException("could not open the file"); vm.importOpml(xml) } catch (e: Exception) { vm.announce("OPML import failed: ${e.message}") }
     }
     val takeoutLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) { val bytes = ctx.contentResolver.openInputStream(uri)?.readBytes() ?: byteArrayOf(); vm.importTakeout(bytes) }
@@ -686,7 +686,7 @@ fun AddFeedScreen(nav: NavController, vm: AppViewModel) {
             Button(onClick = { vm.addFeed(url, cat); nav.popBackStack() }, Modifier.fillMaxWidth().semantics { contentDescription = "Subscribe to feed" }) { Text(stringResource(R.string.subscribe)) }
             HorizontalDivider()
             Text("OPML", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            Button(onClick = { opmlLauncher.launch("text/*") }, Modifier.fillMaxWidth().semantics { contentDescription = "Import OPML file" }) { Text(stringResource(R.string.import_opml)) }
+            Button(onClick = { opmlLauncher.launch(org.blindrss.android.feed.OpmlTree.PICKER_MIME_TYPE) }, Modifier.fillMaxWidth().semantics { contentDescription = "Import OPML file" }) { Text(stringResource(R.string.import_opml)) }
             Button(onClick = { takeoutLauncher.launch("application/zip") }, Modifier.fillMaxWidth().semantics { contentDescription = "Import YouTube Takeout ZIP" }) { Text("Import YouTube Takeout") }
             Text("Subscriptions, playlists and watched channels from a Google Takeout ZIP become feeds in the YouTube category.", style = MaterialTheme.typography.bodySmall)
             Button(onClick = { scope.launch { val opml = vm.repo.exportOpml(); val f = File(ctx.getExternalFilesDir(null), "blindrss-export.opml"); f.writeText(opml); exportMsg = "Exported to ${f.absolutePath}"; shareText(ctx, "BlindRSS OPML", opml.take(500)) } }, Modifier.fillMaxWidth().semantics { contentDescription = "Export OPML file" }) { Text(stringResource(R.string.export_opml)) }
