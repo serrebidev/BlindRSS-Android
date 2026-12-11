@@ -233,21 +233,29 @@ class Repository(val ctx: Context) {
     // each series feed. Failures degrade to the unresolved decision and
     // never fail the refresh that carries the batch.
     private suspend fun skyMediaFor(parsed: List<ParsedArticle>): Map<Int, Pair<String?, String?>> {
-        // Only items whose summary links a Podfollow series are resolved
-        // over the network; other Sky items merely lose an image enclosure
-        // (a thumbnail is not a playable episode, so it must not reach the
-        // Podcasts list or the player). The resolver's article-page fetch
-        // stays unused here: it would fetch every Sky story page per refresh.
+        // Items whose summary links a Podfollow series resolve from the
+        // hint. Podcast-shaped items without that link (Sky RSS carries an
+        // image enclosure even for podcast articles) fall back to the
+        // article page, capped per batch by articleFallbackIndexes so a
+        // refresh never fetches a Sky story page per item. Everything else
+        // merely loses an image enclosure (a thumbnail is not a playable
+        // episode, so it must not reach the Podcasts list or the player).
+        // The resolver reuses its once-per-series cache within the batch,
+        // and every failure degrades to the unresolved decision above.
         val candidates = parsed.withIndex().filter { (_, p) ->
             SkyPodcast.isSkyNewsUrl(p.url) && !SkyPodcast.isAudioMedia(p.mediaUrl, p.mediaType) &&
                 (SkyPodcast.isImageMedia(p.mediaUrl, p.mediaType) || SkyPodcast.podfollowUrl(p.content + "\n" + p.description) != null) }
         if (candidates.isEmpty()) return emptyMap()
+        val fallback = SkyPodcast.articleFallbackIndexes(parsed).toHashSet()
         val resolver = SkyResolver { url -> skyFetch(url) }
         val out = mutableMapOf<Int, Pair<String?, String?>>()
         for ((idx, p) in candidates) {
             val hint = p.content + "\n" + p.description
-            val resolved = if (SkyPodcast.podfollowUrl(hint) == null) null
-                else try { resolver.resolve(p.url, p.title, hint) } catch (_: Exception) { null }
+            val resolved = when {
+                SkyPodcast.podfollowUrl(hint) != null -> try { resolver.resolve(p.url, p.title, hint) } catch (_: Exception) { null }
+                idx in fallback -> try { resolver.resolve(p.url, p.title, "") } catch (_: Exception) { null }
+                else -> null
+            }
             out[idx] = SkyPodcast.desiredMedia(p.mediaUrl, p.mediaType, resolved)
         }
         return out

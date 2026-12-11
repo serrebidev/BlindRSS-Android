@@ -127,6 +127,54 @@ class SkyPodcastTest {
             SkyPodcast.desiredMedia("https://cdn.example.com/t.jpg", "image/jpeg", mp3 to "audio/mpeg"))
     }
 
+    // Residual #9: an item whose summary carries no Podfollow link still
+    // resolves when its article page links the series.
+    @Test fun resolvesViaArticlePageWhenSummaryHasNoPodfollowLink() = runBlocking {
+        val xml = seriesXml(episode("Some other episode", "https://episodes.captivate.fm/episode/other.mp3"), episode(title, mp3))
+        val calls = mutableListOf<String>()
+        val r = resolver(mapOf(articleUrl to """<html><a href="$podfollowUrl">Listen</a></html>""", podfollowUrl to podfollowHtml(), feedUrl to xml), calls)
+        assertEquals(mp3 to "audio/mpeg", r.resolve(articleUrl, title, ""))
+        assertEquals(listOf(articleUrl, podfollowUrl, feedUrl), calls)
+    }
+
+    @Test fun articlePageWithoutPodfollowStaysUnplayable() = runBlocking {
+        val calls = mutableListOf<String>()
+        val r = resolver(mapOf(articleUrl to "<html><p>Plain story, no podcast link.</p></html>"), calls)
+        val resolved = r.resolve(articleUrl, title, "")
+        assertNull(resolved)
+        assertEquals(listOf(articleUrl), calls)
+        // The image enclosure is dropped, never offered as playable media.
+        assertEquals(null to null, SkyPodcast.desiredMedia("https://cdn.example.com/t.jpg", "image/jpeg", resolved))
+    }
+
+    @Test fun articlePagePodfollowNoTitleMatchStaysUnplayable() = runBlocking {
+        val xml = seriesXml(episode("Some other episode", "https://episodes.captivate.fm/episode/other.mp3"))
+        val r = resolver(mapOf(articleUrl to """<html><a href="$podfollowUrl">Listen</a></html>""", podfollowUrl to podfollowHtml(), feedUrl to xml), mutableListOf())
+        assertNull(r.resolve(articleUrl, title, ""))
+    }
+
+    @Test fun articlePageFetchFailureStaysUnplayableWithoutThrowing() = runBlocking {
+        val r = resolver(emptyMap(), mutableListOf())
+        assertNull(r.resolve(articleUrl, title, ""))
+    }
+
+    @Test fun articleFallbackIndexesAreCappedAndPodcastShaped() {
+        fun item(i: Int, url: String, desc: String = "", media: String? = "https://cdn.example.com/t.jpg", type: String? = "image/jpeg") =
+            ParsedArticle("g$i", "T$i", url, "", desc, 0, "", media, type)
+        val sky = "https://news.sky.com/story/x"
+        val parsed = mutableListOf(
+            item(0, sky),                                                            // eligible
+            item(1, sky, media = "https://x.example.com/a.mp3", type = "audio/mpeg"), // already audio
+            item(2, sky, desc = """<a href="https://podfollow.com/x/view">x</a>"""), // summary link resolves without a page fetch
+            item(3, "https://example.com/story/x"),                                  // not Sky
+            item(4, sky, media = null, type = null)                                  // no podcast shape
+        )
+        for (i in 5..11) parsed += item(i, sky)
+        assertEquals(listOf(0, 5, 6, 7, 8), SkyPodcast.articleFallbackIndexes(parsed))
+        assertEquals(listOf(0, 5), SkyPodcast.articleFallbackIndexes(parsed, maxFetches = 2))
+        assertEquals(emptyList<Int>(), SkyPodcast.articleFallbackIndexes(parsed, maxFetches = 0))
+    }
+
     @Test fun audioDetectionUsesTypeOrExtension() {
         assertTrue(SkyPodcast.isAudioMedia("https://x.example.com/feed?id=1", "audio/mp4"))
         assertTrue(SkyPodcast.isAudioMedia("https://x.example.com/a.MP3?token=1", null))

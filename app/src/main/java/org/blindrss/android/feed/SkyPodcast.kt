@@ -103,6 +103,29 @@ object SkyPodcast {
         return url to type
     }
 
+    // Cap on article-page fetches per refreshed batch (Repository calls
+    // this once per feed save), so the no-summary-link fallback can never
+    // fan out to a Sky story page per item.
+    const val MAX_ARTICLE_PAGE_FETCHES = 5
+
+    // Indexes into a parsed batch whose article page may be fetched for a
+    // Podfollow link when the summary carries none. Podcast-shaped on Sky
+    // RSS means an image enclosure and no playable audio yet; items whose
+    // summary already links Podfollow resolve without an article fetch,
+    // and non-Sky or already-audio items never qualify. Feed order, capped.
+    fun articleFallbackIndexes(parsed: List<ParsedArticle>, maxFetches: Int = MAX_ARTICLE_PAGE_FETCHES): List<Int> {
+        if (maxFetches <= 0) return emptyList()
+        val out = mutableListOf<Int>()
+        for ((idx, p) in parsed.withIndex()) {
+            if (out.size >= maxFetches) break
+            if (!isSkyNewsUrl(p.url) || isAudioMedia(p.mediaUrl, p.mediaType)) continue
+            if (!isImageMedia(p.mediaUrl, p.mediaType)) continue
+            if (podfollowUrl(p.content + "\n" + p.description) != null) continue
+            out += idx
+        }
+        return out
+    }
+
     // Desired media for a Sky item after resolution: the resolved audio,
     // else nothing when the current enclosure is an image (a thumbnail is
     // not a playable episode), else the current enclosure unchanged.
