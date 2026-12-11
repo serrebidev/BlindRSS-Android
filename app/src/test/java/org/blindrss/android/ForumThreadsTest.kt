@@ -165,24 +165,24 @@ class ForumThreadsTest {
     // ---- Google Help Community: embedded thread_view JSON (JS string escapes).
     private fun googlePage(): String {
         val topicMeta = JSONArray(); topicMeta.put(999); topicMeta.put(1700000000L)
-        val topic = JSONArray(13); topic.put(0, topicMeta); topic.put(8, "Cannot sign in"); topic.put(12, "<p>Help with <b>login</b></p><script>bad()</script>")
+        val topic = JSONArray(); topic.put(0, topicMeta); topic.put(8, "Cannot sign in"); topic.put(12, "<p>Help with <b>login</b></p><script>bad()</script>")
         val postMeta = JSONArray(); postMeta.put(501); postMeta.put(1700000100000L)
-        val post1 = JSONArray(4); post1.put(0, postMeta); post1.put(3, "<p>Try a password reset</p>")
-        val wrap1 = JSONArray(3); wrap1.put(0, post1)
-        val author1 = JSONArray(1); author1.put(0, "ben"); wrap1.put(2, parentOf(author1))
-        val post2 = JSONArray(4); post2.put(0, JSONArray()); post2.put(3, "<p>It's still broken</p>")
-        val wrap2 = JSONArray(3); wrap2.put(0, post2)
-        val author2 = JSONArray(1); author2.put(0, "cy"); wrap2.put(2, parentOf(author2))
+        val post1 = JSONArray(); post1.put(0, postMeta); post1.put(3, "<p>Try a password reset</p>")
+        val wrap1 = JSONArray(); wrap1.put(0, post1)
+        val author1 = JSONArray(); author1.put(0, "ben"); wrap1.put(2, parentOf(author1))
+        val post2 = JSONArray(); post2.put(0, JSONArray()); post2.put(3, "<p>It's still broken</p>")
+        val wrap2 = JSONArray(); wrap2.put(0, post2)
+        val author2 = JSONArray(); author2.put(0, "cy"); wrap2.put(2, parentOf(author2))
         val replies = JSONArray(); replies.put(wrap1); replies.put(wrap2)
-        val data = JSONArray(40)
+        val data = JSONArray()
         data.put(1, topic)
-        val opAuthor = JSONArray(1); opAuthor.put(0, "amy"); data.put(3, parentOf(opAuthor))
-        val replyWrap = JSONArray(1); replyWrap.put(0, replies); data.put(39, replyWrap)
+        val opAuthor = JSONArray(); opAuthor.put(0, "amy"); data.put(3, parentOf(opAuthor))
+        val replyWrap = JSONArray(); replyWrap.put(0, replies); data.put(39, replyWrap)
         val json = data.toString()
         val escaped = json.replace("\\", "\\\\").replace("'", "\\'")
         return "<html><script>var thread_view='$escaped';</script></html>"
     }
-    private fun parentOf(inner: JSONArray): JSONArray { val outer = JSONArray(1); outer.put(0, inner); return outer }
+    private fun parentOf(inner: JSONArray): JSONArray { val outer = JSONArray(); outer.put(0, inner); return outer }
 
     @Test fun googleSupportThreadFromEmbeddedJson() {
         val html = ForumThreads.googleSupportHtml(googlePage())
