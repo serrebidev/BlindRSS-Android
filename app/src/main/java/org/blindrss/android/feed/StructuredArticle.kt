@@ -316,7 +316,7 @@ object StructuredArticle {
                 "thead" -> heads += c.children().filter { it.normalName() == "tr" }
                 "tbody" -> bodies += c.children().filter { it.normalName() == "tr" }
                 "tfoot" -> foots += c.children().filter { it.normalName() == "tr" }
-                "tr" -> bodies += c
+                "tr" -> bodies.add(c) // not +=: jsoup Element is Iterable, which makes += ambiguous
             }
             val rows = heads + bodies + foots
             val captionEl = t.children().firstOrNull { it.normalName() == "caption" }

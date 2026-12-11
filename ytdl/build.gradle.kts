@@ -14,7 +14,7 @@ android {
     defaultConfig { minSdk = 26 }
     sourceSets["main"].apply {
         manifest.srcFile("$upstream/library/src/main/AndroidManifest.xml")
-        kotlin.srcDirs("$upstream/library/src/main/kotlin", "$upstream/ffmpeg/src/main/kotlin")
+        kotlin.directories += listOf("$upstream/library/src/main/kotlin", "$upstream/ffmpeg/src/main/kotlin")
         jniLibs.srcDirs("$upstream/library/src/main/jniLibs", "$upstream/ffmpeg/src/main/jniLibs")
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
