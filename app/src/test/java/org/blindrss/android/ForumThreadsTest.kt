@@ -3,6 +3,7 @@ package org.blindrss.android
 import kotlinx.coroutines.runBlocking
 import org.blindrss.android.feed.ForumText
 import org.blindrss.android.feed.ForumThreads
+import org.blindrss.android.feed.GroupsIo
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -225,5 +226,110 @@ class ForumThreadsTest {
         assertNull(ForumText.targetFor("https://support.google.com/android/answer/1", ""))
         assertNull(ForumText.targetFor("ftp://lemmy.example/post/9", ""))
         assertNull(ForumText.targetFor("https://example.com/news/story", "https://example.com/feed"))
+    }
+
+    // ---- Residual #1: a failure after the first Lemmy page must render
+    // the comments already fetched plus the plain-text truncation notice,
+    // never a silently partial thread (v3 pages and the v4 cursor alike).
+    @Test fun lemmyPageTwoFetchFailureShowsTruncationNotice() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(50, "Page one only", "0.50", "amy", "https://lemmy.example/u/amy")}]}"""
+        val fake = FakeFetch(listOf("/api/v3/post" to lemmyPost(42), "page=1" to page1))
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", fake::fetch, pageSize = 1)
+        assertTrue(html.contains("Page one only"))
+        assertTrue(html.contains("Comments truncated: showing the first 1 comments."))
+        assertEquals(3, fake.requested.size) // post + page 1 + failed page 2
+    }
+
+    @Test fun lemmyPageTwoMissingCommentsArrayShowsTruncationNotice() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(51, "Still page one", "0.51", "amy", "https://lemmy.example/u/amy")}]}"""
+        val fake = FakeFetch(listOf("/api/v3/post" to lemmyPost(42), "page=1" to page1, "page=2" to "{}"))
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "42", fake::fetch, pageSize = 1)
+        assertTrue(html.contains("Still page one"))
+        assertTrue(html.contains("Comments truncated"))
+    }
+
+    @Test fun lemmyV4CursorPageTwoFailureShowsTruncationNotice() = runBlocking {
+        val page1 = """{"comments":[${lemmyComment(52, "Cursor page one", "0.52", "amy", "https://lemmy.example/u/amy")}],"next_page":"abc"}"""
+        val asked = mutableListOf<String>()
+        val html = ForumThreads.lemmyHtmlExpanded("https://lemmy.example", "7", pageSize = 1, fetch = { url ->
+            asked += url
+            when {
+                url.contains("page_cursor=abc") -> throw java.io.IOException("boom")
+                url.contains("/api/v4/post") -> lemmyPost(7)
+                url.contains("/api/v4/comment/list") -> page1
+                else -> throw java.io.IOException("no v3")
+            }
+        })
+        assertTrue(html.contains("Cursor page one"))
+        assertTrue(html.contains("Comments truncated"))
+        assertTrue(asked.any { it.contains("page_cursor=abc") })
+    }
+
+    // ---- Residual #1: the final Discourse batch failing (fetch throw or
+    // a payload without posts) must not end the thread silently just
+    // because the offset already advanced past the wanted ids.
+    @Test fun discourseFinalBatchFailureShowsTruncationNotice() = runBlocking {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1],"stream":[101,102]}}"""
+        val html = ForumThreads.discourseHtmlExpanded("https://forum.example", "57", fetch = { url ->
+            if (url.contains("posts.json")) throw java.io.IOException("boom") else first
+        })
+        assertTrue(html.contains("Opening post"))
+        assertTrue(html.contains("Thread truncated: showing the first 1 posts."))
+    }
+
+    @Test fun discourseBatchWithoutPostsShowsTruncationNotice() = runBlocking {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1],"stream":[101,102]}}"""
+        val html = ForumThreads.discourseHtmlExpanded("https://forum.example", "58", fetch = { url ->
+            if (url.contains("posts.json")) "{}" else first
+        })
+        assertTrue(html.contains("Opening post"))
+        assertTrue(html.contains("Thread truncated"))
+    }
+
+    // ---- Same class, audited sibling paths: Reddit expanded fetch
+    // failure, the legacy 100-comment caps, and the Groups.io page cap.
+    @Test fun redditExpandedFetchFailureShowsTruncationNotice() = runBlocking {
+        val first = """[{"data":{"children":[{"data":{"id":"post1","subreddit":"x","selftext":"Post body here.","url":"https://www.reddit.com/r/x/comments/post1"}}]}},
+            {"data":{"children":[
+              {"kind":"t1","data":{"id":"c1","parent_id":"t3_post1","author":"amy","body":"Top comment","replies":""}},
+              {"kind":"more","data":{"id":"m1","parent_id":"t1_c1","count":2,"depth":1,"children":["c2","c3"]}}]}}]"""
+        val html = ForumText.redditHtmlExpanded(first) { throw java.io.IOException("boom") }
+        assertTrue(html.contains("amy: Top comment"))
+        assertTrue(html.contains("Comments truncated: showing the first 1 comments."))
+    }
+
+    @Test fun redditLegacyCapShowsTruncationNotice() {
+        val comments = (1..101).joinToString("") { i ->
+            """{"kind":"t1","data":{"author":"a$i","body":"Body $i here","depth":0,"replies":""}},"""
+        }.trimEnd(',')
+        val json = """[{"data":{"children":[{"data":{"selftext":"Post body here.","url":"https://www.reddit.com/r/x/comments/1"}}]}},
+            {"data":{"children":[$comments]}}]"""
+        val html = ForumText.redditHtml(json)
+        assertTrue(html.contains("a100: Body 100 here"))
+        assertFalse(html.contains("Body 101 here"))
+        assertTrue(html.contains("Comments truncated: showing the first 100 comments."))
+    }
+
+    @Test fun lemmyLegacyCapShowsTruncationNotice() {
+        val comments = (1..101).joinToString("") { i ->
+            """{"comment":{"content":"Comment $i here","path":"0.$i"},"creator":{"name":"pam"}},"""
+        }.trimEnd(',')
+        val post = """{"post_view":{"post":{"id":1,"body":"Body","ap_id":"https://lemmy.example/post/1"},"creator":{"name":"pam"}}}"""
+        val html = ForumText.lemmyHtml(post, """{"comments":[$comments]}""")
+        assertTrue(html.contains("Comment 100 here"))
+        assertFalse(html.contains("Comment 101 here"))
+        assertTrue(html.contains("Comments truncated: showing the first 100 comments."))
+    }
+
+    @Test fun groupsIoNextPageShowsTruncationNotice() {
+        val capped = GroupsIo.renderDocument("T", listOf(
+            GroupsIo.TopicPage("T", listOf("amy" to "<p>One</p>"), "https://groups.io/g/x/topic/1?page=2")))
+        assertTrue(capped.contains("One"))
+        assertTrue(capped.contains("Thread truncated: showing the first 1 posts."))
+        val complete = GroupsIo.renderDocument("T", listOf(
+            GroupsIo.TopicPage("T", listOf("amy" to "<p>One</p>"), null)))
+        assertFalse(complete.contains("truncated"))
     }
 }

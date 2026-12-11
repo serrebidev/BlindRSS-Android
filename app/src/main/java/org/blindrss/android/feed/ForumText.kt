@@ -178,25 +178,30 @@ object ForumText {
         }
         if (arr.length() > 1) arr.optJSONObject(1)?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, rootFull) }
         var requests = 0
+        var truncated = false
         while (requests < MAX_FOLLOWUP_REQUESTS && nodes.size < MAX_EXPANDED_COMMENTS) {
             if (pending.isNotEmpty()) {
                 val batch = pending.take(100).filter { it !in seen }; repeat(minOf(100, pending.size)) { pending.removeAt(0) }; batch.forEach { pendingSet.remove(it) }
                 if (batch.isEmpty()) continue
                 requests++
                 val url = "https://www.reddit.com/api/morechildren.json?api_type=json&link_id=$rootFull&children=${batch.joinToString(",")}&limit_children=false&sort=confidence&raw_json=1"
-                val resp = try { fetch(url) } catch (_: Exception) { break }
-                val things = try { val o = JSONObject(resp); o.optJSONObject("data")?.optJSONArray("things") ?: o.optJSONObject("json")?.optJSONObject("data")?.optJSONArray("things") } catch (_: Exception) { null } ?: continue
+                val resp = try { fetch(url) } catch (_: Exception) { truncated = true; break }
+                val things = try { val o = JSONObject(resp); o.optJSONObject("data")?.optJSONArray("things") ?: o.optJSONObject("json")?.optJSONObject("data")?.optJSONArray("things") } catch (_: Exception) { null }
+                if (things == null) { truncated = true; continue }
                 val flat = mutableListOf<Node>(); collectFlat(things, flat, rootFull)
                 for (n in flat) nodes[n.id] = n
                 for (n in flat) { if (n.parentFull == rootFull || n.parentFull.removePrefix("t1_") in nodes) kids.getOrPut(n.parentFull) { mutableListOf() } += n.id else orphans += n.id }
             } else if (contQueue.isNotEmpty()) {
                 val cid = contQueue.removeAt(0); requests++
                 val url = "https://www.reddit.com/r/$sub/comments/$postId/_/$cid.json?raw_json=1&limit=500&depth=10&sort=confidence"
-                val resp = try { fetch(url) } catch (_: Exception) { break }
+                val resp = try { fetch(url) } catch (_: Exception) { truncated = true; break }
                 val thread = try { JSONArray(resp) } catch (_: Exception) { null }
-                if (thread != null && thread.length() > 1) thread.optJSONObject(1)?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, rootFull) }
+                if (thread == null) truncated = true
+                else if (thread.length() > 1) thread.optJSONObject(1)?.optJSONObject("data")?.optJSONArray("children")?.let { visitNested(it, rootFull) }
             } else break
         }
+        // Request/comment caps stop the loop with expansion work queued.
+        if (pending.isNotEmpty() || contQueue.isNotEmpty()) truncated = true
         val comments = mutableListOf<Comment>(); val rendered = HashSet<String>()
         fun render(parentFull: String, depth: Int) {
             for (id in kids[parentFull] ?: emptyList()) {
@@ -208,7 +213,9 @@ object ForumText {
         render(rootFull, 0)
         for (id in orphans) { if (comments.size >= MAX_EXPANDED_COMMENTS) break
             if (rendered.add(id)) { val n = nodes[id] ?: continue; comments += Comment(n.author, n.body, 0); render("t1_$id", 1) } }
-        val sb = StringBuilder(); redditPostHtml(post, sb); commentsHtml(comments, sb); return sb.toString()
+        val sb = StringBuilder(); redditPostHtml(post, sb); commentsHtml(comments, sb)
+        if (truncated) sb.append("<p>Comments truncated: showing the first ").append(comments.size).append(" comments.</p>")
+        return sb.toString()
     }
     fun redditHtml(json: String): String {
         val arr = try { JSONArray(json) } catch (_: Exception) { return "" }
@@ -228,6 +235,7 @@ object ForumText {
                 sb.append("<p>").append(esc(who)).append(": ").append(esc(c.body.replace(Regex("\\s+"), " "))).append("</p>")
             }
         }
+        if (comments.size >= MAX_COMMENTS) sb.append("<p>Comments truncated: showing the first ").append(comments.size).append(" comments.</p>")
         return sb.toString()
     }
 
@@ -271,7 +279,8 @@ object ForumText {
             }
             comments += path to Comment(author, shown, path.split(".").size - 2)
         }
-        val ordered = lemmyOrder(comments).take(MAX_COMMENTS)
+        val all = lemmyOrder(comments)
+        val ordered = all.take(MAX_COMMENTS)
         if (ordered.isNotEmpty()) {
             sb.append("<h2>Comments</h2>")
             for (c in ordered) {
@@ -279,6 +288,7 @@ object ForumText {
                 sb.append("<p>").append(esc(who)).append(": ").append(esc(c.body.replace(Regex("\\s+"), " "))).append("</p>")
             }
         }
+        if (all.size > MAX_COMMENTS) sb.append("<p>Comments truncated: showing the first ").append(ordered.size).append(" comments.</p>")
         return sb.toString()
     }
 }

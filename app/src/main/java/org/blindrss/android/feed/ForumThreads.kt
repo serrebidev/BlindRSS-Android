@@ -129,8 +129,10 @@ object ForumThreads {
                     "$apiRoot/comment/list?post_id=$postId&sort=Old&max_depth=999&limit=$pageSize&page=${requests + 1}"
                 }
                 requests++
-                val payload = try { JSONObject(fetch(url)) } catch (_: Exception) { break }
-                val pageComments = payload.optJSONArray("comments") ?: break
+                val payload = try { JSONObject(fetch(url)) } catch (_: Exception) { null }
+                if (payload == null) { if (pageOneOk) truncated = true; break }
+                val pageComments = payload.optJSONArray("comments")
+                if (pageComments == null) { if (pageOneOk) truncated = true; break }
                 if (requests == 1) pageOneOk = true
                 var newCount = 0
                 for (i in 0 until pageComments.length()) {
@@ -235,9 +237,10 @@ object ForumThreads {
             val batch = wanted.subList(offset, minOf(wanted.size, offset + batchSize))
             offset += batch.size; followUps++
             val qs = batch.joinToString("&") { "post_ids[]=$it" }
-            val pageJson = try { fetch("$origin/t/$topicId/posts.json?$qs") } catch (_: Exception) { break }
-            val page = try { JSONObject(pageJson) } catch (_: Exception) { break }
-            val pagePosts = page.optJSONObject("post_stream")?.optJSONArray("posts") ?: page.optJSONArray("posts") ?: break
+            val pageJson = try { fetch("$origin/t/$topicId/posts.json?$qs") } catch (_: Exception) { truncated = true; break }
+            val page = try { JSONObject(pageJson) } catch (_: Exception) { truncated = true; break }
+            val pagePosts = page.optJSONObject("post_stream")?.optJSONArray("posts") ?: page.optJSONArray("posts")
+            if (pagePosts == null) { truncated = true; break }
             for (i in 0 until pagePosts.length()) {
                 val p = pagePosts.optJSONObject(i) ?: continue; val id = idString(p, "id")
                 if (id.isNotEmpty() && id !in byId && byId.size < maxPosts) byId[id] = p
@@ -245,6 +248,9 @@ object ForumThreads {
             if (byId.size >= maxPosts) { truncated = true; break }
         }
         if (offset < wanted.size) truncated = true
+        // A batch the server answered only in part leaves wanted ids
+        // unfetched with offset already past them: still a partial thread.
+        if (wanted.any { it !in byId }) truncated = true
         val ordered = byId.values.sortedBy { it.optInt("post_number", 0) }.take(maxPosts)
         return renderDiscourse(payload.optString("title").trim().ifBlank { "Discourse topic" }, ordered, truncated)
     }

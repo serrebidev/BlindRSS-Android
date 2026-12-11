@@ -318,7 +318,11 @@ object GroupsIo {
         for (p in pages) for ((author, body) in p.messages) {
             n++; sb.append("<h2>#").append(n).append(" Message by ").append(esc(author)).append("</h2>").append(body)
         }
-        return if (n == 0) "" else sb.toString()
+        if (n == 0) return ""
+        // A last page still linking onward means the caller stopped early
+        // (page cap in Repository): say so instead of ending silently.
+        if (pages.lastOrNull()?.nextUrl != null) sb.append("<p>Thread truncated: showing the first ").append(n).append(" posts.</p>")
+        return sb.toString()
     }
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     private fun host(url: String) = try { java.net.URI(url.trim()).host?.lowercase() ?: "" } catch (_: Exception) { "" }
