@@ -121,8 +121,11 @@ class ChatTranslationService(
         return withContext(Dispatchers.IO) { translateChunkBlocking(text, config) }
     }
 
+    // The code the service actually receives: a preset name or display
+    // label stored by an older version resolves to its preset code here,
+    // and a free-text value with no preset passes through unchanged.
     private fun cleanTarget(config: TranslationConfig): String =
-        config.targetLanguage.trim().ifBlank { "en" }
+        TranslationLanguages.codeFromUiText(config.targetLanguage)
 
     private fun modelsFor(config: TranslationConfig): List<String> =
         if (config.model.isNotBlank()) listOf(config.model.trim())
@@ -402,7 +405,7 @@ object TranslationConfigResolver {
         val provider = TranslationProvider.fromKey(settings.translationProvider.first())
         val apiKey = settings.translationApiKey(provider.key)
         if (apiKey.isBlank()) return null
-        val target = settings.translationTarget.first().trim().ifBlank { "en" }
+        val target = TranslationLanguages.codeFromUiText(settings.translationTarget.first())
         val model = settings.translationModel(provider.key).first().trim()
         return TranslationConfig(provider, target, model, apiKey)
     }

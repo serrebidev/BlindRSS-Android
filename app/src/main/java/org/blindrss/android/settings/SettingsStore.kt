@@ -7,6 +7,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.blindrss.android.translation.TranslationLanguages
 import java.security.KeyStore
 import java.util.Base64
 import javax.crypto.Cipher
@@ -239,7 +240,12 @@ class SettingsStore(private val ctx: Context) {
     fun translationModel(provider: String): Flow<String> = ctx.ds.data.map { it[stringPreferencesKey("translation_model_$provider")] ?: "" }
     suspend fun saveTranslation(enabled: Boolean, provider: String, target: String, model: String, apiKey: String) { ctx.ds.edit {
         it[booleanPreferencesKey("translation_enabled")] = enabled; it[stringPreferencesKey("translation_provider")] = provider
-        it[stringPreferencesKey("translation_target_language")] = target.trim().ifBlank { "en" }
+        // Stored format unchanged: still the language code string under the
+        // same key. A preset name/display label picked or typed in the UI
+        // is normalised to its code here, exactly as the desktop dialog's
+        // _translation_language_code_from_ui does on save; a free-text
+        // value with no preset is stored as typed.
+        it[stringPreferencesKey("translation_target_language")] = TranslationLanguages.codeFromUiText(target)
         it[stringPreferencesKey("translation_model_$provider")] = model.trim()
         it[stringPreferencesKey("translation_key_${provider}_enc")] = if (apiKey.isEmpty()) "" else encrypt(apiKey) } }
     // YouTube account (SmartTube-style device-code sign-in): the refresh

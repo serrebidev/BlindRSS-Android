@@ -30,6 +30,7 @@ import org.blindrss.android.translation.ChatTranslationService
 import org.blindrss.android.translation.TranslationCache
 import org.blindrss.android.translation.TranslationConfigResolver
 import org.blindrss.android.translation.TranslationException
+import org.blindrss.android.translation.TranslationLanguages
 import org.blindrss.android.translation.TranslationProvider
 import java.io.File
 
@@ -82,10 +83,30 @@ fun TranslationSettingsSection(s: SettingsStore, onStatus: (String) -> Unit) {
                         .semantics { contentDescription = "Translation service ${p.label}" })
             }
         }
+        // Preset list ported from the desktop edition (an editable
+        // ComboBox there): picking a preset fills the field below with
+        // its code, and the field stays freely editable, so a custom
+        // code or name with no preset still works exactly as before.
+        var presetMenu by remember { mutableStateOf(false) }
+        val selectedPreset = TranslationLanguages.presetForCode(target)
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            OutlinedButton(onClick = { presetMenu = true },
+                Modifier.fillMaxWidth().semantics {
+                    contentDescription = selectedPreset?.let { "Target language preset, ${it.displayLabel} selected" }
+                        ?: "Choose target language preset"
+                }) {
+                Text(selectedPreset?.let { "Target language preset: ${it.displayLabel}" } ?: "Choose target language preset")
+            }
+            DropdownMenu(presetMenu, { presetMenu = false }) {
+                TranslationLanguages.presetsForDisplay().forEach { p ->
+                    DropdownMenuItem({ Text(p.displayLabel) }, { target = p.code; presetMenu = false })
+                }
+            }
+        }
         OutlinedTextField(target, { target = it },
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).semantics { contentDescription = "Target language" },
             label = { Text("Target language") }, singleLine = true)
-        Text("A language code or name, for example es, fr, pt-BR or Spanish.",
+        Text("Choose a language above or type a code (e.g. en, es, fr, pt-BR). A language code or name, for example es, fr, pt-BR or Spanish.",
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(model, { model = it },

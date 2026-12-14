@@ -9,6 +9,7 @@ import org.blindrss.android.translation.TranslationCache
 import org.blindrss.android.translation.TranslationChunking
 import org.blindrss.android.translation.TranslationConfig
 import org.blindrss.android.translation.TranslationException
+import org.blindrss.android.translation.TranslationLanguages
 import org.blindrss.android.translation.TranslationProvider
 import org.blindrss.android.translation.TranslationTransport
 import org.junit.Assert.assertEquals
@@ -234,5 +235,253 @@ class TranslationTest {
         assertEquals("", service.translateChunk("", config()))
         assertEquals("", service.translateChunk("   ", config()).ifBlank { "" })
         assertEquals(0, transport.calls.size)
+    }
+
+    // Reader translation presets (issue #2 residual): the preset list is a
+    // port of the desktop edition's _TRANSLATION_LANGUAGE_PRESETS in
+    // gui/dialogs.py. The full expected list is asserted so a preset can
+    // never be dropped, renamed or recoded silently.
+    @Test
+    fun translationLanguagePresetListMatchesDesktop() {
+        val expected = listOf(
+            "Abkhazian" to "ab",
+            "Afar" to "aa",
+            "Afrikaans" to "af",
+            "Akan" to "ak",
+            "Albanian" to "sq",
+            "Amharic" to "am",
+            "Arabic" to "ar",
+            "Aragonese" to "an",
+            "Armenian" to "hy",
+            "Assamese" to "as",
+            "Avaric" to "av",
+            "Avestan" to "ae",
+            "Aymara" to "ay",
+            "Azerbaijani" to "az",
+            "Bambara" to "bm",
+            "Bashkir" to "ba",
+            "Basque" to "eu",
+            "Belarusian" to "be",
+            "Bengali" to "bn",
+            "Bislama" to "bi",
+            "Bosnian" to "bs",
+            "Breton" to "br",
+            "Bulgarian" to "bg",
+            "Burmese" to "my",
+            "Catalan" to "ca",
+            "Chamorro" to "ch",
+            "Chechen" to "ce",
+            "Chichewa" to "ny",
+            "Chinese (Simplified)" to "zh-CN",
+            "Chinese (Traditional)" to "zh-TW",
+            "Chinese" to "zh",
+            "Church Slavic" to "cu",
+            "Chuvash" to "cv",
+            "Cornish" to "kw",
+            "Corsican" to "co",
+            "Cree" to "cr",
+            "Croatian" to "hr",
+            "Czech" to "cs",
+            "Danish" to "da",
+            "Divehi" to "dv",
+            "Dutch (Belgium)" to "nl-BE",
+            "Dutch" to "nl",
+            "Dzongkha" to "dz",
+            "English" to "en",
+            "Esperanto" to "eo",
+            "Estonian" to "et",
+            "Ewe" to "ee",
+            "Faroese" to "fo",
+            "Fijian" to "fj",
+            "Finnish" to "fi",
+            "French" to "fr",
+            "Fulah" to "ff",
+            "Galician" to "gl",
+            "Ganda" to "lg",
+            "Georgian" to "ka",
+            "German" to "de",
+            "Guarani" to "gn",
+            "Gujarati" to "gu",
+            "Haitian" to "ht",
+            "Hausa" to "ha",
+            "Hebrew" to "he",
+            "Herero" to "hz",
+            "Hindi" to "hi",
+            "Hiri Motu" to "ho",
+            "Hungarian" to "hu",
+            "Icelandic" to "is",
+            "Ido" to "io",
+            "Igbo" to "ig",
+            "Indonesian" to "id",
+            "Interlingua (International Auxiliary Language Association)" to "ia",
+            "Interlingue" to "ie",
+            "Inuktitut" to "iu",
+            "Inupiaq" to "ik",
+            "Irish" to "ga",
+            "Italian" to "it",
+            "Japanese" to "ja",
+            "Javanese" to "jv",
+            "Kalaallisut" to "kl",
+            "Kannada" to "kn",
+            "Kanuri" to "kr",
+            "Kashmiri" to "ks",
+            "Kazakh" to "kk",
+            "Khmer" to "km",
+            "Kikuyu" to "ki",
+            "Kinyarwanda" to "rw",
+            "Kirghiz" to "ky",
+            "Komi" to "kv",
+            "Kongo" to "kg",
+            "Korean" to "ko",
+            "Kuanyama" to "kj",
+            "Kurdish" to "ku",
+            "Lao" to "lo",
+            "Latin" to "la",
+            "Latvian" to "lv",
+            "Limburgan" to "li",
+            "Lingala" to "ln",
+            "Lithuanian" to "lt",
+            "Luba-Katanga" to "lu",
+            "Luxembourgish" to "lb",
+            "Macedonian" to "mk",
+            "Malagasy" to "mg",
+            "Malay (macrolanguage)" to "ms",
+            "Malayalam" to "ml",
+            "Maltese" to "mt",
+            "Manx" to "gv",
+            "Maori" to "mi",
+            "Marathi" to "mr",
+            "Marshallese" to "mh",
+            "Modern Greek (1453-)" to "el",
+            "Mongolian" to "mn",
+            "Nauruan" to "na",
+            "Navajo" to "nv",
+            "Ndonga" to "ng",
+            "Nepali (macrolanguage)" to "ne",
+            "North Ndebele" to "nd",
+            "Northern Sami" to "se",
+            "Norwegian" to "no",
+            "Norwegian Bokmal" to "nb",
+            "Norwegian Nynorsk" to "nn",
+            "Occitan (post 1500)" to "oc",
+            "Ojibwa" to "oj",
+            "Oriya (macrolanguage)" to "or",
+            "Oromo" to "om",
+            "Ossetian" to "os",
+            "Pali" to "pi",
+            "Panjabi" to "pa",
+            "Persian" to "fa",
+            "Polish" to "pl",
+            "Portuguese (Brazil)" to "pt-BR",
+            "Portuguese (Portugal)" to "pt-PT",
+            "Portuguese" to "pt",
+            "Pushto" to "ps",
+            "Quechua" to "qu",
+            "Romanian" to "ro",
+            "Romansh" to "rm",
+            "Rundi" to "rn",
+            "Russian" to "ru",
+            "Samoan" to "sm",
+            "Sango" to "sg",
+            "Sanskrit" to "sa",
+            "Sardinian" to "sc",
+            "Scottish Gaelic" to "gd",
+            "Serbian" to "sr",
+            "Serbo-Croatian" to "sh",
+            "Shona" to "sn",
+            "Sichuan Yi" to "ii",
+            "Sindhi" to "sd",
+            "Sinhala" to "si",
+            "Slovak" to "sk",
+            "Slovenian" to "sl",
+            "Somali" to "so",
+            "South Ndebele" to "nr",
+            "Southern Sotho" to "st",
+            "Spanish" to "es",
+            "Sundanese" to "su",
+            "Swahili (macrolanguage)" to "sw",
+            "Swati" to "ss",
+            "Swedish" to "sv",
+            "Tagalog" to "tl",
+            "Tahitian" to "ty",
+            "Tajik" to "tg",
+            "Tamil" to "ta",
+            "Tatar" to "tt",
+            "Telugu" to "te",
+            "Thai" to "th",
+            "Tibetan" to "bo",
+            "Tigrinya" to "ti",
+            "Tonga (Tonga Islands)" to "to",
+            "Tsonga" to "ts",
+            "Tswana" to "tn",
+            "Turkish" to "tr",
+            "Turkmen" to "tk",
+            "Twi" to "tw",
+            "Uighur" to "ug",
+            "Ukrainian" to "uk",
+            "Urdu" to "ur",
+            "Uzbek" to "uz",
+            "Venda" to "ve",
+            "Vietnamese" to "vi",
+            "Volapuk" to "vo",
+            "Walloon" to "wa",
+            "Welsh" to "cy",
+            "Western Frisian" to "fy",
+            "Wolof" to "wo",
+            "Xhosa" to "xh",
+            "Yiddish" to "yi",
+            "Yoruba" to "yo",
+            "Zhuang" to "za",
+            "Zulu" to "zu"
+        )
+        assertEquals(expected, TranslationLanguages.PRESETS.map { it.name to it.code })
+        // The desktop dialog shows the choices sorted by "Name (code)".
+        assertEquals(
+            expected.map { (name, code) -> "$name ($code)" }.sorted(),
+            TranslationLanguages.presetsForDisplay().map { it.displayLabel })
+    }
+
+    @Test
+    fun everyPresetMapsToTheCodeTheEngineReceives() = runBlocking {
+        val transport = FakeTransport { _, _, _ ->
+            200 to """{"choices":[{"message":{"content":"Hola"}}]}"""
+        }
+        val service = ChatTranslationService(transport)
+        for (preset in TranslationLanguages.PRESETS) {
+            assertEquals(preset.code, TranslationLanguages.codeFromUiText(preset.displayLabel))
+            assertEquals(preset.code, TranslationLanguages.codeFromUiText(preset.name))
+            assertEquals(preset.code, TranslationLanguages.codeFromUiText(preset.code))
+            assertEquals(preset, TranslationLanguages.presetForCode(preset.code))
+            // Engine boundary: even a config still carrying the picked
+            // display label is sent to the service as the preset's code.
+            service.translateChunk("Hello", config(target = preset.displayLabel))
+            assertTrue(
+                "preset ${preset.displayLabel} must reach the service as ${preset.code}",
+                transport.calls.last().body.contains("Target language: ${preset.code}"))
+        }
+        assertEquals(TranslationLanguages.PRESETS.size, transport.calls.size)
+    }
+
+    @Test
+    fun previouslyStoredFreeTextTargetStillResolves() = runBlocking {
+        // Desktop is presets PLUS free text: values with no preset pass
+        // through unchanged (trimmed), blank still defaults to English.
+        assertEquals("tlh", TranslationLanguages.codeFromUiText("tlh"))
+        assertEquals("Klingon", TranslationLanguages.codeFromUiText("Klingon"))
+        assertEquals("es", TranslationLanguages.codeFromUiText("  es "))
+        assertEquals("pt-BR", TranslationLanguages.codeFromUiText("pt-BR"))
+        assertEquals("es", TranslationLanguages.codeFromUiText("Spanish"))
+        assertEquals("es", TranslationLanguages.codeFromUiText("Spanish (es)"))
+        assertEquals("en", TranslationLanguages.codeFromUiText(""))
+        assertEquals("en", TranslationLanguages.codeFromUiText("   "))
+        assertNull(TranslationLanguages.presetForCode("tlh"))
+        assertEquals(
+            TranslationLanguages.presetForCode("pt-br"),
+            TranslationLanguages.presetForCode("pt-BR"))
+        val transport = FakeTransport { _, _, _ ->
+            200 to """{"choices":[{"message":{"content":"Hola"}}]}"""
+        }
+        ChatTranslationService(transport).translateChunk("Hello", config(target = "tlh"))
+        assertTrue(transport.calls.single().body.contains("Target language: tlh"))
     }
 }
