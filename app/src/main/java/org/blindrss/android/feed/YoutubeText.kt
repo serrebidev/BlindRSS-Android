@@ -260,6 +260,8 @@ object YoutubeText {
             if (total > comments.size) sb.append("<p>Showing ").append(comments.size)
                 .append(" of ").append(total).append(" public comments; the source returned only ")
                 .append(comments.size).append(".</p>")
+            else if (info.optBoolean(COMMENTS_INCOMPLETE_KEY, false)) sb.append(
+                "<p>YouTube returned an incomplete comment page after retry; all comments received are shown below.</p>")
             for (c in comments) {
                 val label = if (c.depth > 0) "Reply by ${c.author}" else c.author
                 sb.append("<p>").append(esc(label)).append(": ")
@@ -268,6 +270,94 @@ object YoutubeText {
             }
         }
         return sb.toString()
+    }
+
+    // Comment completeness, port of desktop extract_video_info's retry: when
+    // a fetch is incomplete (yt-dlp reported "Incomplete data received", kept
+    // in the info JSON under this key by Ytdl, or fewer distinct comments
+    // arrived than comment_count), the extraction is retried ONCE and the two
+    // comment lists are unioned by id. Still incomplete after the retry, the
+    // key stays set and buildHtml shows its notice (plus the Showing-N-of-M
+    // notice whenever the count is known to be short).
+    const val COMMENTS_INCOMPLETE_KEY = "_blindrss_comments_incomplete"
+    const val MAX_COMMENT_ATTEMPTS = 2 // the first fetch plus one retry, as desktop
+
+    // Desktop union key: the comment id (stripped); a comment with no id
+    // falls back to a canonical dump of the whole object.
+    private fun commentKey(o: JSONObject): String {
+        val id = o.optString("id").trim()
+        return if (id.isNotEmpty()) "id:$id" else "json:" + canonicalJson(o)
+    }
+    private fun canonicalJson(v: Any?): String = when (v) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject -> v.keys().asSequence().sorted()
+            .joinToString(",", "{", "}") { k -> "${JSONObject.quote(k)}:${canonicalJson(v.opt(k))}" }
+        is JSONArray -> (0 until v.length()).joinToString(",", "[", "]") { canonicalJson(v.opt(it)) }
+        is String -> JSONObject.quote(v)
+        is Boolean, is Number -> v.toString()
+        else -> JSONObject.quote(v.toString())
+    }
+
+    // Distinct comments actually received (raw yt-dlp objects, before the
+    // text/threading cleanup in parseComments).
+    fun receivedCommentCount(arr: JSONArray?): Int {
+        if (arr == null) return 0
+        val seen = mutableSetOf<String>()
+        for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { seen += commentKey(it) }
+        return seen.size
+    }
+
+    fun commentsIncomplete(info: JSONObject): Boolean {
+        if (info.optBoolean(COMMENTS_INCOMPLETE_KEY, false)) return true
+        val total = info.optInt("comment_count", -1)
+        if (total <= 0) return false
+        val arr = info.optJSONArray("comments") ?: return true
+        return receivedCommentCount(arr) < total
+    }
+    fun commentsIncomplete(infoJson: String): Boolean =
+        try { commentsIncomplete(JSONObject(infoJson)) } catch (_: Exception) { false }
+
+    // Union of two raw comment lists, first fetch first, deduped by id.
+    // Raw objects pass through untouched, so ids, parents, pinned flags and
+    // long text survive for parseComments/threadedComments.
+    fun unionComments(first: JSONArray?, retry: JSONArray?): JSONArray {
+        val out = JSONArray(); val seen = mutableSetOf<String>()
+        for (arr in listOf(first, retry)) {
+            if (arr == null) continue
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (seen.add(commentKey(o))) out.put(o)
+            }
+        }
+        return out
+    }
+
+    // Desktop merge: the retry document wins, its comments replaced by the
+    // union of both fetches (original order first).
+    fun mergeCommentRetry(first: JSONObject, retry: JSONObject): JSONObject {
+        val merged = JSONObject(retry.toString())
+        merged.put("comments", unionComments(first.optJSONArray("comments"), retry.optJSONArray("comments")))
+        return merged
+    }
+
+    // Run the bounded completeness retry around an already-fetched info
+    // document. [fetchRetry] re-runs the extraction (Ytdl) and returns its
+    // info JSON, or null/throws when the retry failed; a failed retry keeps
+    // every comment already received and just leaves the result flagged.
+    fun completeComments(infoJson: String, fetchRetry: () -> String?): String {
+        val first = try { JSONObject(infoJson) } catch (_: Exception) { return infoJson }
+        if (!commentsIncomplete(first)) return infoJson
+        var info = first
+        var attempts = 1
+        while (attempts < MAX_COMMENT_ATTEMPTS) {
+            attempts++
+            val retryJson = try { fetchRetry() } catch (_: Exception) { null } ?: break
+            val retry = try { JSONObject(retryJson) } catch (_: Exception) { break }
+            info = mergeCommentRetry(info, retry)
+            if (!commentsIncomplete(info)) { info.remove(COMMENTS_INCOMPLETE_KEY); return info.toString() }
+        }
+        info.put(COMMENTS_INCOMPLETE_KEY, true)
+        return info.toString()
     }
 
     data class Comment(val id: String, val parentId: String?, val author: String, val text: String,

@@ -153,6 +153,84 @@ class Yt24SliceTest {
         assertEquals(listOf(0L to "A", 60_000L to "B"), ChapterLogic.normalize(listOf(60_000L to "B", 0L to "A", 999_000L to "Beyond"), 300_000))
     }
 
+    // ---- comment completeness retry/union (desktop youtube_fulltext parity) ----
+    private fun comment(id: String, author: String, text: String, likes: Int = 0, parent: String? = null, pinned: Boolean = false): String {
+        val o = org.json.JSONObject()
+        o.put("id", id); o.put("author", author); o.put("text", text); o.put("like_count", likes)
+        if (parent != null) o.put("parent", parent)
+        if (pinned) o.put("is_pinned", true)
+        return o.toString()
+    }
+
+    @Test fun commentRetryUnionsMissingCommentsAndClearsNotice() {
+        val first = """{"comment_count":3,"comments":[${comment("p1", "Low", "Parent", 1)},${comment("r1", "Kid", "Reply", 5, parent = "p1")}]}"""
+        val retry = """{"comment_count":3,"comments":[${comment("p1", "Low", "Parent", 1)},${comment("p2", "Pin", "Pinned root", 2, pinned = true)}]}"""
+        var calls = 0
+        val merged = YoutubeText.completeComments(first) { calls++; retry }
+        assertEquals(1, calls) // exactly one retry
+        val info = org.json.JSONObject(merged)
+        assertFalse(info.optBoolean(YoutubeText.COMMENTS_INCOMPLETE_KEY, false))
+        assertFalse(YoutubeText.commentsIncomplete(info))
+        assertEquals(3, YoutubeText.receivedCommentCount(info.getJSONArray("comments")))
+        val html = YoutubeText.buildHtml(merged, emptyList())
+        assertTrue(html.contains("Pin: Pinned root")); assertTrue(html.contains("Reply by Kid:"))
+        assertFalse(html.contains("Showing ")); assertFalse(html.contains("incomplete comment page"))
+    }
+
+    @Test fun commentRetriesExhaustedKeepNoticeWithCorrectCounts() {
+        val first = """{"comment_count":5,"comments":[${comment("p1", "A", "One")},${comment("p2", "B", "Two")}]}"""
+        var calls = 0
+        val merged = YoutubeText.completeComments(first) { calls++; first } // retry returns nothing new
+        assertEquals(YoutubeText.MAX_COMMENT_ATTEMPTS - 1, calls) // bounded: one retry, never more
+        val info = org.json.JSONObject(merged)
+        assertTrue(info.optBoolean(YoutubeText.COMMENTS_INCOMPLETE_KEY, false))
+        assertTrue(YoutubeText.commentsIncomplete(info))
+        val html = YoutubeText.buildHtml(merged, emptyList())
+        assertTrue(html.contains("Showing 2 of 5 public comments; the source returned only 2."))
+    }
+
+    @Test fun commentRetryFailureKeepsReceivedCommentsAndFlags() {
+        val first = """{"comment_count":4,"comments":[${comment("p1", "A", "One")}]}"""
+        val merged = YoutubeText.completeComments(first) { throw java.io.IOException("yt-dlp failed") }
+        val info = org.json.JSONObject(merged)
+        assertTrue(info.optBoolean(YoutubeText.COMMENTS_INCOMPLETE_KEY, false))
+        assertEquals(1, YoutubeText.receivedCommentCount(info.getJSONArray("comments")))
+        // Count unknown but the yt-dlp signal was set: the after-retry notice shows.
+        val signalOnly = """{"_blindrss_comments_incomplete":true,"comments":[${comment("p1", "A", "One")}]}"""
+        val flagged = YoutubeText.completeComments(signalOnly) { null }
+        assertTrue(YoutubeText.buildHtml(flagged, emptyList()).contains("incomplete comment page after retry"))
+    }
+
+    @Test fun commentUnionDedupesDuplicateIds() {
+        val a = org.json.JSONArray("""[${comment("x", "A", "First copy")},${comment("y", "B", "Why")}]""")
+        val b = org.json.JSONArray("""[${comment("x", "A", "Duplicate copy")},${comment("z", "C", "Zed")}]""")
+        val union = YoutubeText.unionComments(a, b)
+        assertEquals(3, union.length())
+        assertEquals("First copy", union.getJSONObject(0).getString("text")) // first fetch wins
+        // No-id comments dedupe on the canonical object dump, as desktop.
+        val anon = YoutubeText.unionComments(
+            org.json.JSONArray("""[{"author":"Anon","text":"Same"}]"""),
+            org.json.JSONArray("""[{"text":"Same","author":"Anon"}]"""))
+        assertEquals(1, anon.length())
+    }
+
+    @Test fun commentUnionPreservesParentsPinnedAndThreading() {
+        val first = """{"comment_count":3,"comments":[${comment("p1", "Low", "Parent", 1)},${comment("r1", "Kid", "Reply", 500, parent = "p1")}]}"""
+        val retry = """{"comment_count":3,"comments":[${comment("p2", "Pin", "Pinned root", 2, pinned = true)}]}"""
+        val merged = YoutubeText.completeComments(first) { retry }
+        val threaded = YoutubeText.threadedComments(org.json.JSONObject(merged).getJSONArray("comments"))
+        assertEquals(listOf("Pin", "Low", "Kid"), threaded.map { it.author }) // pinned root first, reply under its parent
+        assertEquals("p1", threaded[2].parentId); assertEquals(1, threaded[2].depth)
+        assertTrue(threaded[0].pinned)
+    }
+
+    @Test fun completeCommentsAreNotRetried() {
+        val full = """{"comment_count":2,"comments":[${comment("p1", "A", "One")},${comment("p2", "B", "Two")}]}"""
+        var calls = 0
+        val out = YoutubeText.completeComments(full) { calls++; full }
+        assertEquals(0, calls); assertEquals(full, out) // untouched, no extra yt-dlp run
+    }
+
     @Test fun chapterFreshnessAndNegativeCache() {
         val now = 100L * ChapterFreshness.NEGATIVE_MS
         assertFalse(ChapterFreshness.shouldLoad(true, "linked", "u", now - 1000, "u", now))

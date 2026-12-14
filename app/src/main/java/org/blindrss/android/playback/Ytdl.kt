@@ -63,13 +63,30 @@ object Ytdl {
 
     fun infoJsonBlocking(ctx: Context, pageUrl: String): String {
         init(ctx)
+        // max_comments spelled out (all parents, replies, per-thread replies
+        // and depth), as on desktop, so a future yt-dlp default cannot
+        // silently collapse discussions.
         val req = YoutubeDLRequest(pageUrl).addOption("-J").addOption("--skip-download").addOption("--write-comments")
+            .addOption("--extractor-args", "youtube:max_comments=all,all,all,all,all")
             .addOption("--no-playlist").addOption("--no-warnings")
         val res = try { YoutubeDL.execute(req, null, null) } catch (e: Exception) { throw IOException(e.message?.lines()?.lastOrNull { it.isNotBlank() } ?: "yt-dlp failed", e) }
         val out = res.out.trim()
         if (!out.startsWith("{")) throw IOException(res.err.lines().lastOrNull { it.isNotBlank() } ?: "No video info found on this page")
-        return out
+        // YouTube occasionally cuts a comment continuation off with
+        // "Incomplete data received" while still returning a partial
+        // document. Keep that signal in the JSON (desktop's
+        // _blindrss_comments_incomplete) so YoutubeText.completeComments can
+        // run its one union retry; without the signal the JSON is untouched.
+        if (!res.err.contains("incomplete data received", ignoreCase = true)) return out
+        return try { org.json.JSONObject(out).put(org.blindrss.android.feed.YoutubeText.COMMENTS_INCOMPLETE_KEY, true).toString() }
+            catch (_: Exception) { out }
     }
+
+    // The comment-completeness retry fetch. yt-dlp has no comments-only
+    // extraction, so this is a second full info fetch (desktop also retries
+    // the whole extraction); YoutubeText.completeComments unions the two
+    // comment lists by id and discards the rest of this document.
+    fun commentsJsonBlocking(ctx: Context, pageUrl: String): String = infoJsonBlocking(ctx, pageUrl)
 
     // Light info for player chapters: no comments, far cheaper than the
     // reader's full info call. Raises IOException when yt-dlp cannot run.

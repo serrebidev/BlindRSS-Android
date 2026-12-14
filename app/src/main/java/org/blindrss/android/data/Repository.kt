@@ -821,7 +821,11 @@ class Repository(val ctx: Context) {
     // locale; a failed track falls through to the next. Caption fetches are
     // cookie-free, host-checked and size-bounded (the URL is remote JSON).
     private suspend fun youtubeArticleHtml(pageUrl: String): String = withContext(Dispatchers.IO) {
-        val info = org.blindrss.android.playback.Ytdl.infoJsonBlocking(ctx, pageUrl)
+        val rawInfo = org.blindrss.android.playback.Ytdl.infoJsonBlocking(ctx, pageUrl)
+        // Comment completeness: one bounded retry + union by id when the
+        // first fetch came back short (desktop parity, YoutubeText).
+        val info = YoutubeText.completeComments(rawInfo) {
+            org.blindrss.android.playback.Ytdl.commentsJsonBlocking(ctx, pageUrl) }
         val locale = try { ctx.resources.configuration.locales[0]?.toLanguageTag() ?: "" } catch (_: Exception) { "" }
             .ifBlank { java.util.Locale.getDefault().toLanguageTag() }
         var lines: List<Pair<Long, String>> = emptyList()
