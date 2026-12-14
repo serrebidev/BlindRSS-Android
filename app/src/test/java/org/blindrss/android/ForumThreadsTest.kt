@@ -114,8 +114,8 @@ class ForumThreadsTest {
 
     // ---- Discourse: first page plus posts.json batches, post_number order,
     // deleted placeholder, @username fallback, cooked HTML sanitized.
-    private fun discoursePost(id: Int, number: Int, cooked: String, name: String = "", username: String = "user$id", replyTo: Int = 0, deletedAt: String = "") =
-        """{"id":$id,"post_number":$number,"username":"$username","name":"$name","cooked":"$cooked","created_at":"2024-01-02T03:04:05.000Z"${if (replyTo > 0) ",\"reply_to_post_number\":$replyTo" else ""}${if (deletedAt.isNotEmpty()) ",\"deleted_at\":\"$deletedAt\"" else ""}}"""
+    private fun discoursePost(id: Int, number: Int, cooked: String, name: String = "", username: String = "user$id", replyTo: Int = 0, deletedAt: String = "", postType: Int = 0, hidden: Boolean = false) =
+        """{"id":$id,"post_number":$number,"username":"$username","name":"$name","cooked":"$cooked","created_at":"2024-01-02T03:04:05.000Z"${if (replyTo > 0) ",\"reply_to_post_number\":$replyTo" else ""}${if (deletedAt.isNotEmpty()) ",\"deleted_at\":\"$deletedAt\"" else ""}${if (postType > 0) ",\"post_type\":$postType" else ""}${if (hidden) ",\"hidden\":true" else ""}}"""
 
     @Test fun discourseMultiPageDeletedAndSanitized() = runBlocking {
         val p1 = discoursePost(101, 1, "<p>Opening post</p>", name = "Amy A")
@@ -160,6 +160,81 @@ class ForumThreadsTest {
         })
         assertTrue(html.contains("Two"))
         assertTrue(html.contains("Thread truncated"))
+    }
+
+    // ---- Discourse post_type / hidden (issue #6 residual): whispers
+    // (post_type 4) and small actions (post_type 3) are not public posts
+    // and are dropped outright; a hidden post keeps its place as a
+    // [hidden] placeholder with its body withheld; post_type 1 and a
+    // missing post_type render exactly as before.
+    @Test fun discourseWhisperAndSmallActionPostsDropped() {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>", postType = 1)
+        val p2 = discoursePost(102, 2, "<p>Staff only whisper body</p>", username = "mod", postType = 4)
+        val p3 = discoursePost(103, 3, "<p>Topic closed action body</p>", username = "system", postType = 3)
+        val p4 = discoursePost(104, 4, "<p>Ordinary reply</p>", postType = 1)
+        val first = """{"title":"T","post_stream":{"posts":[$p1,$p2,$p3,$p4],"stream":[101,102,103,104]}}"""
+        val html = ForumThreads.discourseHtml(first, "https://forum.example", "55")
+        assertTrue(html.contains("Opening post"))
+        assertTrue(html.contains("Ordinary reply"))
+        assertFalse(html.contains("Staff only whisper body"))
+        assertFalse(html.contains("Topic closed action body"))
+        assertFalse(html.contains("#2 Message"))
+        assertFalse(html.contains("#3 Message"))
+        assertFalse(html.contains("@mod"))
+        assertFalse(html.contains("truncated"))
+    }
+
+    @Test fun discourseHiddenPostMarkedAndBodyWithheld() {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>")
+        val p2 = discoursePost(102, 2, "<p>Flagged body text</p>", hidden = true)
+        val p3 = discoursePost(103, 3, "<p>After hidden</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1,$p2,$p3],"stream":[101,102,103]}}"""
+        val html = ForumThreads.discourseHtml(first, "https://forum.example", "55")
+        assertTrue(html.contains("#2 Message by @user102"))
+        assertTrue(html.contains("[hidden]"))
+        assertFalse(html.contains("Flagged body text"))
+        assertTrue(html.indexOf("Opening post") < html.indexOf("[hidden]"))
+        assertTrue(html.indexOf("[hidden]") < html.indexOf("After hidden"))
+    }
+
+    @Test fun discourseRegularAndMissingPostTypeUnaffected() {
+        val p1 = discoursePost(101, 1, "<p>Typed opening</p>", postType = 1)
+        val p2 = discoursePost(102, 2, "<p>Untyped reply</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1,$p2],"stream":[101,102]}}"""
+        val html = ForumThreads.discourseHtml(first, "https://forum.example", "55")
+        assertTrue(html.contains("#1 Posted by @user101"))
+        assertTrue(html.contains("Typed opening"))
+        assertTrue(html.contains("#2 Message by @user102"))
+        assertTrue(html.contains("Untyped reply"))
+        assertFalse(html.contains("[hidden]"))
+        assertFalse(html.contains("truncated"))
+    }
+
+    @Test fun discourseExpandedBatchWhisperDroppedAndHiddenMarked() = runBlocking {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>")
+        val p2 = discoursePost(102, 2, "<p>Batch whisper body</p>", username = "mod", postType = 4)
+        val p3 = discoursePost(103, 3, "<p>Batch flagged body</p>", hidden = true)
+        val first = """{"title":"T","post_stream":{"posts":[$p1],"stream":[101,102,103]}}"""
+        val page = """{"post_stream":{"posts":[$p2,$p3]}}"""
+        val fake = FakeFetch(listOf("posts.json" to page, "/t/59.json" to first))
+        val html = ForumThreads.discourseHtmlExpanded("https://forum.example", "59", fake::fetch)
+        assertTrue(html.contains("Opening post"))
+        assertFalse(html.contains("Batch whisper body"))
+        assertTrue(html.contains("[hidden]"))
+        assertFalse(html.contains("Batch flagged body"))
+        assertFalse(html.contains("truncated"))
+        assertEquals(2, fake.requested.size) // topic + one batch
+    }
+
+    // ---- Single-payload Discourse entry: a stream listing posts the
+    // payload does not carry is a partial thread and must say so (the
+    // expanded path already notices mid-pagination failures).
+    @Test fun discourseSinglePayloadMissingStreamPostsShowsTruncationNotice() {
+        val p1 = discoursePost(101, 1, "<p>Opening post</p>")
+        val first = """{"title":"T","post_stream":{"posts":[$p1],"stream":[101,102,103]}}"""
+        val html = ForumThreads.discourseHtml(first, "https://forum.example", "55")
+        assertTrue(html.contains("Opening post"))
+        assertTrue(html.contains("Thread truncated: showing the first 1 posts."))
     }
 
     // ---- Google Help Community: embedded thread_view JSON (JS string escapes).

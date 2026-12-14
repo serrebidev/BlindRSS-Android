@@ -212,7 +212,16 @@ object ForumThreads {
         val posts = stream.optJSONArray("posts") ?: return ""
         val byId = LinkedHashMap<String, JSONObject>()
         for (i in 0 until posts.length()) { val p = posts.optJSONObject(i) ?: continue; val id = idString(p, "id"); if (id.isNotEmpty()) byId[id] = p }
-        return renderDiscourse(payload.optString("title").trim(), byId.values.sortedBy { it.optInt("post_number", 0) }, false)
+        // This entry has no fetch to complete the thread with: a stream
+        // listing ids the payload does not carry is a partial thread and
+        // must say so, like the expanded path below.
+        var truncated = false
+        val streamArr = stream.optJSONArray("stream")
+        if (streamArr != null) for (i in 0 until streamArr.length()) {
+            val v = streamArr.opt(i)?.toString()?.trim() ?: ""
+            if (v.isNotEmpty() && v.all { it.isDigit() } && v !in byId) { truncated = true; break }
+        }
+        return renderDiscourse(payload.optString("title").trim(), byId.values.sortedBy { it.optInt("post_number", 0) }, truncated)
     }
     private suspend fun discourseHtmlFromPayload(
         payload: JSONObject, origin: String, topicId: String, fetch: suspend (String) -> String,
@@ -259,10 +268,23 @@ object ForumThreads {
         if (title.isNotEmpty()) sb.append("<h1>").append(esc(title)).append("</h1>")
         var sections = 0
         posts.forEachIndexed { index, post ->
+            // Discourse post_type (Post.types: regular 1, moderator_action
+            // 2, small_action 3, whisper 4): only regular posts are public
+            // thread content. Whispers are staff-only and small/moderator
+            // actions are notices, not posts; the public rendering the
+            // desktop editions mirror never shows them as ordinary posts,
+            // so drop them outright (no heading, no body) if a payload
+            // exposes them. A missing post_type is a regular post (the
+            // desktop fixtures omit the field).
+            if (post.has("post_type") && !post.isNull("post_type") && post.optInt("post_type", 1) != 1) return@forEachIndexed
             val number = post.optInt("post_number", 0).takeIf { it > 0 } ?: (index + 1)
             val deleted = post.optString("deleted_at").trim().isNotEmpty()
-            val body = if (deleted) "<p>[deleted]</p>" else cleanHtml(post.optString("cooked"))
-            if (!deleted && plainTextOfHtml(body).isEmpty()) return@forEachIndexed
+            // A hidden post (flagged, awaiting review) keeps its place in
+            // the thread but its body is not public: render the same kind
+            // of placeholder as a deleted post instead of the cooked body.
+            val hidden = post.optBoolean("hidden")
+            val body = if (deleted) "<p>[deleted]</p>" else if (hidden) "<p>[hidden]</p>" else cleanHtml(post.optString("cooked"))
+            if (!deleted && !hidden && plainTextOfHtml(body).isEmpty()) return@forEachIndexed
             val username = post.optString("username").trim()
             val author = post.optString("name").trim().ifBlank { if (username.isNotEmpty()) "@$username" else "Unknown author" }
             val role = if (sections == 0) "Posted" else "Message"
