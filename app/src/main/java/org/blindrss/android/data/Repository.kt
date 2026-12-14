@@ -676,7 +676,23 @@ class Repository(val ctx: Context) {
     // Unsubscribes on the server first; if that fails the feed stays, so it cannot come back on the next sync.
     suspend fun deleteFeed(f: FeedEntity) = withContext(Dispatchers.IO) {
         f.remoteId?.let { id -> buildProvider()?.removeFeed(id, f.category) }
-        articles.deleteByFeed(f.id); feeds.delete(f)
+        // The feed's trashed articles leave tombstone rows plus a label
+        // sidecar entry each; both must go with the feed, exactly as a
+        // purge clears them (purgeDeletedArticle), or they leak forever.
+        // Live articles deleted by deleteByFeed never had sidecar entries
+        // (the sidecar is written only when an article is trashed), so no
+        // label work is owed for them. Sidecar clears run after the Room
+        // transaction commits, as in deleteArticles, so a rollback cannot
+        // strand a label entry for a tombstone that still exists.
+        val trashed = misc.deletedByFeed(f.id)
+        db.withTransaction {
+            for (d in trashed) {
+                misc.deleteChapters(d.id); misc.deletePlayback(d.id); misc.deleteDownload(d.id)
+                misc.purgeDeleted(d.id)
+            }
+            articles.deleteByFeed(f.id); feeds.delete(f)
+        }
+        for (d in trashed) settings.clearDeletedLabels(d.id)
     }
     suspend fun markFeedRead(f: FeedEntity) = withContext(Dispatchers.IO) { articles.markFeedRead(f.id); f.remoteId?.let { id -> try { buildProvider()?.markFeedRead(id) } catch (_: Exception) {} } }
     // Folder branch management (Categories screen), via FolderStore: paths
