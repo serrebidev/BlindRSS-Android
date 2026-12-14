@@ -174,7 +174,7 @@ object YouTubeInnertube {
                 }
             }
             for (wanted in listOf("DESCRIPTION_CHAPTERS", "AUTO_CHAPTERS")) byKey[wanted]?.let { candidates += it }
-            candidates += byKey.values
+            candidates.addAll(byKey.values)
             for (candidate in candidates) {
                 val list = (candidate as? JSONObject)?.optJSONArray("chapters") ?: continue
                 val pairs = mutableListOf<Pair<Long?, String>>()
