@@ -850,8 +850,9 @@ class Repository(val ctx: Context) {
         }
     }
     // Chapter sources in order: linked Podcasting 2.0 JSON (cookie-free,
-    // bounded), YouTube info chapters (light yt-dlp call), then embedded
-    // ID3/MP4 chapters (downloaded file first, else bounded ranged reads).
+    // bounded), YouTube chapters (InnerTube watch-next, then a light yt-dlp
+    // call), then embedded ID3/MP4/Ogg/FLAC chapters (downloaded file
+    // first, else bounded ranged reads).
     // The winning source and check time persist in ChapterStore: fresh rows
     // are kept 15 minutes; a "none" result is retried after 7 days or when
     // the source changes, instead of refetching on every play.
@@ -867,9 +868,15 @@ class Repository(val ctx: Context) {
             val body = try { fetchBoundedNoCookies(linked, 1_000_000) } catch (_: Exception) { null }
             if (body != null) { val parsed = PodcastChapterJson.parse(body); if (parsed.isNotEmpty()) { pairs = parsed; source = "linked" } }
         }
-        if (pairs.isEmpty() && YoutubeText.isVideoUrl(a.url) && org.blindrss.android.playback.Ytdl.supported()) {
-            try { val info = withContext(Dispatchers.IO) { org.blindrss.android.playback.Ytdl.chaptersInfoJsonBlocking(ctx, a.url) }
-                val parsed = YoutubeText.chapters(info); if (parsed.isNotEmpty()) { pairs = parsed; source = "youtube" } } catch (_: Exception) {}
+        if (pairs.isEmpty() && YoutubeText.isVideoUrl(a.url)) {
+            // InnerTube watch-next chapters first (the desktop order: no
+            // yt-dlp run, works on every device), yt-dlp as its fallback.
+            try { val parsed = withContext(Dispatchers.IO) { org.blindrss.android.playback.YouTubeInnertube.chapters(a.url) }
+                if (parsed.isNotEmpty()) { pairs = parsed; source = "youtube" } } catch (_: Exception) {}
+            if (pairs.isEmpty() && org.blindrss.android.playback.Ytdl.supported()) {
+                try { val info = withContext(Dispatchers.IO) { org.blindrss.android.playback.Ytdl.chaptersInfoJsonBlocking(ctx, a.url) }
+                    val parsed = YoutubeText.chapters(info); if (parsed.isNotEmpty()) { pairs = parsed; source = "youtube" } } catch (_: Exception) {}
+            }
         }
         if (pairs.isEmpty()) {
             val local = misc.download(a.id)?.filePath?.let { java.io.File(it) }?.takeIf { it.exists() }
@@ -878,6 +885,7 @@ class Repository(val ctx: Context) {
                     local != null -> EmbeddedChapters.chaptersFromLocalFile(local, EmbeddedChapters.isMp4(local.path, a.mediaType))
                     a.mediaUrl != null && Id3Notes.isMp3(a.mediaUrl, a.mediaType) -> EmbeddedChapters.fetchId3Chapters(http, a.mediaUrl, identity().first)
                     a.mediaUrl != null && EmbeddedChapters.isMp4(a.mediaUrl, a.mediaType) -> EmbeddedChapters.fetchMp4Chapters(http, a.mediaUrl, identity().first)
+                    a.mediaUrl != null && EmbeddedChapters.isOggOrFlac(a.mediaUrl, a.mediaType) -> EmbeddedChapters.fetchVorbisChapters(http, a.mediaUrl, identity().first)
                     else -> emptyList()
                 }
             }
