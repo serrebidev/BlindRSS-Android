@@ -75,7 +75,6 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
     val doDelete = { if (confirmDelete) askDelete = true else vm.deleteArticle(a) }
     val downloaded = a.id in vm.downloadedIds.collectAsState().value
     val playable = vm.canPlay(a)
-    val state = buildString { if (!a.isRead) append("Unread. "); if (a.isFavorite) append("Favorite. "); if (a.mediaUrl != null) append("Has media. "); if (downloaded) append("Downloaded. ") }
     // List rows arrive without content, so the spoken article text is loaded for rows on screen only.
     val full by produceState(a, a, prefs.readText) { if (prefs.readText) value = try { vm.repo.articles.byId(a.id) } catch (_: Exception) { null } ?: a }
     // Reading order (user-configurable): title, source, info, article text, status.
@@ -93,10 +92,10 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
             .onFocusChanged { if (it.isFocused) onRowFocused(a) }
             .semantics(mergeDescendants = true) {
             if (selectionMode) {
-                // Real selected/toggleable state alongside read/favorite state;
-                // double tap toggles, there is no open action in this mode.
+                // Real selected/toggleable state; read/favorite stay in the spoken text.
+                // Double tap toggles, there is no open action in this mode.
                 contentDescription = "$speech ${if (isSelected) "Selected." else "Not selected."} Double tap to ${if (isSelected) "remove from selection." else "select."}"
-                stateDescription = listOf(if (isSelected) "Selected" else "Not selected", if (a.isRead) "Read" else "Unread", if (a.isFavorite) "Favorite" else "Not favorite").joinToString(", ")
+                stateDescription = if (isSelected) "Selected" else "Not selected"
                 this.selected = isSelected
                 toggleableState = if (isSelected) ToggleableState.On else ToggleableState.Off
                 role = Role.Checkbox
@@ -105,7 +104,7 @@ fun ArticleRow(a: ArticleEntity, feeds: List<FeedEntity>, onOpen: () -> Unit, on
                 )
             } else {
                 contentDescription = "$speech Double tap to open. Double tap and hold for actions."
-                stateDescription = if (a.isRead) "Read" else "Unread"
+                // No stateDescription: TalkBack would speak read state on every row, ignoring the Read status setting.
                 customActions = listOf(
                     CustomAccessibilityAction(if (a.isRead) "Mark unread" else "Mark read") { vm.setRead(a, !a.isRead); true },
                     CustomAccessibilityAction(if (a.isFavorite) "Remove favorite" else "Add favorite") { vm.toggleFavorite(a); true },
