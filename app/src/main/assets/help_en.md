@@ -47,7 +47,10 @@ or selected and subscribed together.
 
 Articles open in the browser by default. Settings, Reading, can open them in
 BlindRSS instead, as feed text or as full text. Full text recovers the whole
-article when a feed only ships a summary. YouTube videos read as articles:
+article when a feed only ships a summary. With Settings, Reading, Save full
+text on, article lists speak the full article too: each row reads its title
+and then the whole text, fetched once when the row first appears, and an
+article opened as full text is kept for its row. YouTube videos read as articles:
 the description, chapters, transcript, and top comments. Reddit and Lemmy
 discussions read as one whole thread, the post followed by its comments.
 

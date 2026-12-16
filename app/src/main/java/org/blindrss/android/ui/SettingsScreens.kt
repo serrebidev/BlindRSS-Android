@@ -223,7 +223,7 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                 item { Choices(stringResource(R.string.open_youtube_videos_in), listOf("YOUTUBE_APP" to "YouTube app", "SMARTTUBE" to "SmartTube", "BROWSER" to "Browser", "IN_APP" to "BlindRSS audio player"), ytMode) { scope.launch { s.setYoutubeOpenMode(it) } }
                     Note(stringResource(R.string.falls_back_to_the_browser)) }
                 item { Heading(stringResource(R.string.offline)) }
-                item { SwitchRow(stringResource(R.string.save_full_text_for_offline), offline, "Downloads up to 50 new unread articles per refresh. Uses more data.") { scope.launch { s.setFlag("save_full_text", it) } } }
+                item { SwitchRow(stringResource(R.string.save_full_text_for_offline), offline, "Fetches the whole article for up to 50 new unread articles per refresh, and for any article as its row appears in a list, so the list reads the full article. Uses more data.") { scope.launch { s.setFlag("save_full_text", it) } } }
                 item { Heading(stringResource(R.string.reader_presentation)) }
                 item { val v by s.readerStructured.map { it as Boolean? }.collectAsState(null); if (v != null) SwitchRow(stringResource(R.string.structured_reader), v!!, "Keeps headings, lists, tables with their headers and working links in the article reader. Off shows plain paragraphs.") { scope.launch { s.setFlag("reader_structured", it) } } }
                 item { val v by s.readerBullets.collectAsState(false); SwitchRow(stringResource(R.string.list_bullets), v, "Speaks a bullet before list items in the reader.") { scope.launch { s.setFlag("reader_bullets", it) } } }

@@ -246,7 +246,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         announce("Downloading ${eps.size} recovered episodes from ${f.title}. Progress is in the notification.")
         var failed = 0; for (a in eps) try { Downloads.enqueue(getApplication(), a) } catch (_: Exception) { failed++ }
         if (failed > 0) announce("$failed recovered downloads from ${f.title} failed to start") } }
-    fun loadFullText(a: ArticleEntity, cb: (String?) -> Unit) { viewModelScope.launch { try { val t = repo.fullText(a); announce("Full text loaded"); cb(t) } catch (e: Exception) { announce("Full text unavailable. Showing feed text. ${e.message}"); cb(null) } } }
+    // The fetched text is also saved, so the article's list row speaks the whole article.
+    fun loadFullText(a: ArticleEntity, fresh: Boolean = false, cb: (String?) -> Unit) { viewModelScope.launch { try { val t = repo.fullText(a, fresh); announce("Full text loaded"); cb(t); try { repo.storeFullText(a.id, t) } catch (_: Exception) {} } catch (e: Exception) { announce("Full text unavailable. Showing feed text. ${e.message}"); cb(null) } } }
     fun isYouTube(url: String): Boolean = Regex("youtube\\.com|youtu\\.be", RegexOption.IGNORE_CASE).containsMatchIn(url)
     // Single entry point for opening an article, honoring the open-mode settings.
     fun openArticle(ctx: android.content.Context, a: ArticleEntity, nav: androidx.navigation.NavController) {

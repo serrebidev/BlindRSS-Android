@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -723,8 +724,9 @@ class Repository(val ctx: Context) {
         folders.ensureTree()
         val list = feeds.all().filter { !YouTubeAccountSync.isRecFeed(it.url) }.map { Triple(it.title, it.url, FolderPath.canonical(it.category)) }
         OpmlTree.writeNested(list, folders.allRowPaths()) }
-    suspend fun fullText(a: ArticleEntity): String {
-        if (OFFLINE in a.labels.split(",")) return a.content
+    // fresh: skip the saved copy (the reader's Fetch again button).
+    suspend fun fullText(a: ArticleEntity, fresh: Boolean = false): String {
+        if (!fresh && OFFLINE in a.labels.split(",")) return a.content
         // Miniflux can extract server-side; prefer it for Miniflux-synced articles.
         val p = try { buildProvider() } catch (_: Exception) { null }
         if (p is MinifluxProvider && a.remoteId != null) {
@@ -1056,13 +1058,37 @@ class Repository(val ctx: Context) {
     // tagged so the reader uses it offline; failures are tagged too so they are not retried every refresh.
     private suspend fun saveOfflineText() {
         if (!settings.saveFullText.first()) return
-        val gate = Semaphore(4)
-        coroutineScope { articles.offlineCandidates(50, System.currentTimeMillis() - 7L * 86_400_000).filter { !it.url.contains("youtube.com") && !it.url.contains("youtu.be") }.map { a -> async { gate.withPermit {
-            val text = try { fullText(a) } catch (_: Exception) { null }
-            articles.setContent(a.id, text ?: a.content, (a.labels.split(",") + (if (text != null) OFFLINE else OFFLINE_FAILED)).filter { it.isNotBlank() }.distinct().joinToString(","))
+        coroutineScope { articles.offlineCandidates(50, System.currentTimeMillis() - 7L * 86_400_000).filter { wantsSavedFullText(it) }.map { a -> async { fullTextGate.withPermit {
+            storeFullText(a.id, try { fullText(a) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null })
         } } }.awaitAll() }
     }
+    private val fullTextGate = Semaphore(4)
+    // Saves fetched full text into content, so list rows speak the whole article (their label reads content).
+    // Kept only when longer than the feed text; failures are tagged so they are not retried.
+    suspend fun storeFullText(id: String, text: String?) {
+        val a = articles.byId(id) ?: return
+        val feedText = a.content.ifBlank { a.description }
+        val better = text != null && FullText.plainLength(text) > FullText.plainLength(feedText)
+        val labels = a.labels.split(",").filter { it.isNotBlank() && it != OFFLINE && it != OFFLINE_FAILED } + (if (text != null) OFFLINE else OFFLINE_FAILED)
+        articles.setContent(id, if (better) text!! else feedText, labels.joinToString(","))
+    }
+    // A list row on screen with Save full text on: fetch its full text once, like the refresh batch,
+    // for articles the batch skips (read, older than 7 days, past the 50 per refresh). Returns the updated row.
+    suspend fun rowFullText(id: String): ArticleEntity? {
+        if (!settings.saveFullText.first()) return null
+        val a = articles.byId(id)?.takeIf { wantsSavedFullText(it) } ?: return null
+        fullTextGate.withPermit {
+            val text = try { fullText(a) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { null }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            storeFullText(id, text)
+        }
+        return articles.byId(id)
+    }
     companion object { const val OFFLINE = "__fulltext"; const val OFFLINE_FAILED = "__fulltext_none"
+        // Not yet tried, a web page, not YouTube, and no playable enclosure (an image enclosure is only a thumbnail).
+        fun wantsSavedFullText(a: ArticleEntity): Boolean { val l = a.labels.split(",")
+            return OFFLINE !in l && OFFLINE_FAILED !in l && a.url.startsWith("http") && !a.url.contains("youtube.com") && !a.url.contains("youtu.be") &&
+                (a.mediaUrl.isNullOrBlank() || SkyPodcast.isImageMedia(a.mediaUrl, a.mediaType)) }
         fun looksLikeFeed(body: String): Boolean { val t = body.trimStart()
             return t.startsWith("{") || (t.startsWith("<") && (t.contains("<rss") || t.contains("<feed") || t.contains("<RDF") || t.contains("\"version\""))) }
         data class Keyed(val id: String, val link: String, val media: String?)
