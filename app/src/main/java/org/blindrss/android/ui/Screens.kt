@@ -169,6 +169,7 @@ fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: Nav
     scopeKey: String = "all", lockedRead: ReadFilter? = null, lockMedia: Boolean = false) {
     val ctx = LocalContext.current
     val prefs by vm.repo.settings.listPrefs.collectAsState(ListReadingPrefs())
+    val collapseTitles by vm.repo.settings.flag("collapse_duplicate_titles", false).collectAsState(false)
     val sortPrefs by vm.repo.settings.articleSort.collectAsState(ArticleSortPrefs())
     val scope = rememberCoroutineScope()
     // Per-view filter state, saved across rotation and reset when the scope
@@ -182,8 +183,8 @@ fun ArticleList(articles: List<ArticleEntity>, feeds: List<FeedEntity>, nav: Nav
     val mediaFilter = if (lockMedia) MediaFilter.ALL else runCatching { MediaFilter.valueOf(mediaFilterName) }.getOrDefault(MediaFilter.ALL)
     val feedTitles = remember(feeds) { feeds.associate { it.id to it.title } }
     // Sort/filter runs off the main thread; the whole library is in memory.
-    val displayed by produceState(initialValue = articles, articles, sortPrefs, readFilter, mediaFilter, feedTitles) {
-        value = withContext(Dispatchers.Default) { applyListQuery(articles, feedTitles, sortPrefs, readFilter, mediaFilter, { vm.canPlay(it) }) }
+    val displayed by produceState(initialValue = articles, articles, sortPrefs, readFilter, mediaFilter, feedTitles, collapseTitles) {
+        value = withContext(Dispatchers.Default) { applyListQuery(articles, feedTitles, sortPrefs, readFilter, mediaFilter, { vm.canPlay(it) }, collapseDuplicates = collapseTitles) }
     }
     var pendingCountAnnounce by remember { mutableStateOf(false) }
     LaunchedEffect(displayed) { if (pendingCountAnnounce) { pendingCountAnnounce = false; vm.announce("${displayed.size} articles shown.") } }

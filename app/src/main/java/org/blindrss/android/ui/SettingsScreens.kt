@@ -246,6 +246,7 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                 item { SwitchRow(stringResource(R.string.favorite_and_media_flags), lp.readFlags) { save(lp.copy(readFlags = it)) } }
                 if (lp.readText) item { Choices(stringResource(R.string.article_text), listOf("FULL" to "Full article", "PARTIAL" to "First 600 characters", "SUMMARY" to "Summary"), lp.textAmount) { save(lp.copy(textAmount = it)) } }
                 item { Choices(stringResource(R.string.read_status), listOf("END" to "At the end", "START" to "After the title", "OFF" to "Off"), lp.statusPosition) { save(lp.copy(statusPosition = it)) } }
+                item { val collapseTitles by s.flag("collapse_duplicate_titles", false).collectAsState(false); SwitchRow(stringResource(R.string.show_repeated_titles_once), collapseTitles, stringResource(R.string.show_repeated_titles_once_summary)) { scope.launch { s.setFlag("collapse_duplicate_titles", it) } } }
             } }
         "sync" -> { val interval by s.syncInterval.collectAsState(60); val wifi by s.wifiOnly.collectAsState(false)
             val onStart by s.refreshOnStart.collectAsState(false); val notify by s.notifyNew.collectAsState(true); val keep by s.maxPerFeed.collectAsState(0)

@@ -67,7 +67,8 @@ fun applyListQuery(
     readFilter: ReadFilter,
     mediaFilter: MediaFilter,
     canPlay: (ArticleEntity) -> Boolean,
-    locale: Locale = Locale.getDefault()
+    locale: Locale = Locale.getDefault(),
+    collapseDuplicates: Boolean = false
 ): List<ArticleEntity> {
     val filtered = articles.filter { a ->
         val readOk = when (readFilter) {
@@ -128,7 +129,49 @@ fun applyListQuery(
         if (c == 0) c = x.id.compareTo(y.id)
         c
     }
-    return filtered.sortedWith(comparator)
+    val collapsed = if (collapseDuplicates) collapseDuplicateTitles(filtered) else filtered
+    return collapsed.sortedWith(comparator)
+}
+
+// ---- Duplicate-title collapse (desktop Python PR #159 parity). ----
+
+// Normalized title used to group duplicates: case and
+// surrounding/repeated whitespace are normalized away, because feeds
+// carrying the same story differ in both. A title with no usable text
+// keys to "", and "" never groups — collapsing every untitled entry
+// into one row would hide them all. Locale.ROOT keeps the fold
+// deterministic (Python casefolds); the list's display collator is a
+// separate concern.
+fun duplicateTitleKey(title: String): String =
+    title.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ").lowercase(Locale.ROOT)
+
+// Collapse articles sharing a title down to one row, newest kept.
+// Feeds republish, two subscriptions carry the same story, and some
+// providers return one entry under several ids, so the same headline
+// can fill consecutive rows. Each title group keeps exactly one row:
+// the newest by date, tie-broken by id so the surviving row is the
+// same on every emission. Keeping the newest rather than the first
+// unread copy is deliberate: a group whose kept row changed as soon
+// as the user read it would make the article pop back up later (the
+// reappearing-article behavior desktop issues #35 and #106 fixed).
+// Input order is preserved for the survivors, and nothing is
+// deleted: this is a display-time filter only.
+fun collapseDuplicateTitles(articles: List<ArticleEntity>): List<ArticleEntity> {
+    if (articles.size <= 1) return articles
+    val keys = articles.map { duplicateTitleKey(it.title) }
+    val winners = HashMap<String, Int>()
+    articles.forEachIndexed { idx, a ->
+        val key = keys[idx]
+        if (key.isEmpty()) return@forEachIndexed
+        val cur = winners[key]
+        if (cur == null || a.date > articles[cur].date ||
+            (a.date == articles[cur].date && a.id > articles[cur].id)
+        ) {
+            winners[key] = idx
+        }
+    }
+    val keep = winners.values.toSet()
+    return articles.filterIndexed { idx, _ -> keys[idx].isEmpty() || idx in keep }
 }
 
 // ---- Multi-select (issue #16): pure helpers, no Android types. ----

@@ -203,4 +203,6 @@
     <string name="report_issue">Report an issue on GitHub</string>
     <string name="report_issue_summary">Title</string>
     <string name="report_issue_details">Description</string>
+    <string name="show_repeated_titles_once">Show repeated article titles only once, keeping the newest copy</string>
+    <string name="show_repeated_titles_once_summary">Hides duplicates from republished stories and overlapping feeds. Nothing is deleted; turn this off to see every copy again.</string>
 </resources>
