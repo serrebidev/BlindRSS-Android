@@ -205,4 +205,6 @@
     <string name="report_issue_details">Description</string>
     <string name="show_repeated_titles_once">Show repeated article titles only once, keeping the newest copy</string>
     <string name="show_repeated_titles_once_summary">Hides duplicates from republished stories and overlapping feeds. Nothing is deleted; turn this off to see every copy again.</string>
+    <string name="notify_title_only_once">Notify about an article title only once, even when several feeds carry the same story or a feed reports it as new again</string>
+    <string name="notify_title_only_once_summary">Later copies of a title you have already been notified about stay quiet. Articles with no title are matched by their article id instead.</string>
 </resources>

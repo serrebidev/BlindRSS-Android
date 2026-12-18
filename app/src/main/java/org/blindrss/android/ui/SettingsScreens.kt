@@ -301,6 +301,7 @@ fun SettingsSectionScreen(nav: NavController, vm: AppViewModel, section: String)
                     if (notifyMode == "INDIVIDUAL") {
                         Choices("Most individual notifications per refresh", listOf(1, 3, 5, 10, 20).map { it to "$it" }, notifyCap) { scope.launch { s.setNotifyCap(it) } }
                         Note("Individual notifications show article titles and feed names. Articles beyond the limit are gathered into one summary notification.") } }
+                item { val notifyOnce by s.notifyNewArticlesOnce.collectAsState(false); SwitchRow(stringResource(R.string.notify_title_only_once), notifyOnce, stringResource(R.string.notify_title_only_once_summary)) { scope.launch { s.setFlag("notify_new_articles_once", it) } } }
                 item { Status(status) }
             } }
         "playback" -> { val speed by s.playbackSpeed.collectAsState(1f); val silence by s.skipSilence.collectAsState(true); val sponsor by s.sponsorBlock.collectAsState(true); val catDl by s.categoryDownloads.collectAsState(false); val seekMs by s.seekIntervalMs.collectAsState(10_000L)

@@ -76,6 +76,15 @@ class SettingsStore(private val ctx: Context) {
     suspend fun setNotifyMode(v: String) { ctx.ds.edit { it[stringPreferencesKey("notify_mode")] = if (v == "INDIVIDUAL") "INDIVIDUAL" else "COUNT" } }
     val notifyCap: Flow<Int> = ctx.ds.data.map { it[intPreferencesKey("notify_cap")] ?: 5 }
     suspend fun setNotifyCap(v: Int) { ctx.ds.edit { it[intPreferencesKey("notify_cap")] = v.coerceIn(1, 50) } }
+    // Notify about an article title only once (desktop Python PR #160
+    // parity), off by default. The persisted fingerprint history lives
+    // beside it as one comma-joined string, newest last; it is device
+    // notification state, so it stays out of library backups.
+    val notifyNewArticlesOnce = flag("notify_new_articles_once", false)
+    suspend fun notifiedHistoryRaw(): String =
+        ctx.ds.data.first()[stringPreferencesKey("notified_title_history")] ?: ""
+    suspend fun saveNotifiedHistoryRaw(v: String) {
+        ctx.ds.edit { it[stringPreferencesKey("notified_title_history")] = v } }
     suspend fun secret(): String = ctx.ds.data.map { it[SECRET] ?: "" }.first().let { if (it.isEmpty()) "" else decrypt(it) }
     suspend fun refreshToken(): String = ctx.ds.data.map { it[REFRESH_TOKEN] ?: "" }.first().let { if (it.isEmpty()) "" else decrypt(it) }
     suspend fun appId(): String = ctx.ds.data.map { it[APP_ID] ?: "" }.first()
@@ -312,6 +321,7 @@ class SettingsStore(private val ctx: Context) {
     private val BACKUP_EXACT_KEYS = setOf(
         "provider", "server_url", "username", "app_id",
         "playback_speed", "sync_interval_min", "notify_new", "notify_mode", "notify_cap",
+        "notify_new_articles_once",
         "sync_wifi_only", "refresh_on_start", "save_full_text", "category_downloads",
         "max_per_feed", "auto_update_check", "feed_ua_preset", "retention_days",
         "delete_behaviour", "delete_move_target", "confirm_delete", "search_titles_only",

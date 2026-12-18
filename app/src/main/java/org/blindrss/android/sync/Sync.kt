@@ -17,10 +17,22 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         val repo = Repository(applicationContext)
         return try {
             val r = repo.refreshAll()
-            if (r.notifyItems.isNotEmpty() && repo.settings.notifyNew.first())
-                postNewArticleNotifications(applicationContext, r.notifyItems,
-                    individual = repo.settings.notifyMode.first() == "INDIVIDUAL",
-                    cap = repo.settings.notifyCap.first())
+            if (r.notifyItems.isNotEmpty() && repo.settings.notifyNew.first()) {
+                // Title-once dedup (opt-in) applies here, at posting
+                // time: a manual refresh posts no notifications, and
+                // notifications switched off must not consume titles.
+                val once = repo.settings.notifyNewArticlesOnce.first()
+                val history = if (once)
+                    NotifyPlanner.parseNotifiedHistory(repo.settings.notifiedHistoryRaw())
+                    else emptyList()
+                val deduped = NotifyPlanner.dedupeForNotification(r.notifyItems, once, history)
+                if (once) repo.settings.saveNotifiedHistoryRaw(
+                    NotifyPlanner.encodeNotifiedHistory(deduped.history))
+                if (deduped.items.isNotEmpty())
+                    postNewArticleNotifications(applicationContext, deduped.items,
+                        individual = repo.settings.notifyMode.first() == "INDIVIDUAL",
+                        cap = repo.settings.notifyCap.first())
+            }
             // An expired YouTube sign-in surfaces once, not on every run.
             if (repo.settings.flag("yt_expired_pending", false).first() && !repo.settings.flag("yt_expired_notified", false).first()) {
                 notifyYouTubeSignIn(applicationContext); repo.settings.setFlag("yt_expired_notified", true) }
