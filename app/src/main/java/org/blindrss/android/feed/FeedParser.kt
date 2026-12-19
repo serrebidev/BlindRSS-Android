@@ -193,6 +193,15 @@ object FullText {
         doomed.forEach { it.remove() }
     }
 
+    // Drop standalone accessibility skip-link labels (hiddenbrain.org's
+    // "Skip to content" / "Skip to footer") from flattened page text.
+    // Standalone lines only: the same words inside a sentence stay.
+    fun stripSkipLinkLines(text: String): String =
+        text.lines().filterNot {
+            it.trim().equals("Skip to content", ignoreCase = true) ||
+                it.trim().equals("Skip to footer", ignoreCase = true)
+        }.joinToString("\n")
+
     // Drop promo lines from plain text (reader-proxy fallbacks); host-scoped.
     fun stripAndroidAuthorityPromoText(text: String, url: String): String {
         if (!hostIs(hostOf(url), "androidauthority.com")) return text
@@ -212,7 +221,14 @@ object FullText {
     private val nprPromo = Regex(
         """Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.""" +
         """|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)""" +
-        """|Support public media with NPR\+ and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include bonus episodes and sponsor-free listening\. Learn more at\s*plus\.npr\.org\."""
+        """|Support public media (?:with NPR\+|by subscribing to NPR\+) and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include (?:bonus episodes and )?sponsor-free listening\. Learn more at\s*plus\.npr\.org\.""" +
+        """|Interested in more .+\? Email us your question at\s*\S+@npr\.org\.""" +
+        """|Listen to .+ on Spotify and Apple Podcasts\.""" +
+        """|Connect with The Indicator from Planet Money""" +
+        """|The Indicator newsletter\s*[-—–]\s*a weekly roundup of news, ideas and staff picks""" +
+        """|Instagram, TikTok and YouTube""" +
+        """|Find the Planet Money book""" +
+        """|Find the Planet Money game, Sell Me A Sasquatch, and other merch at the NPR Shop!"""
     )
 
     fun stripNprBoilerplate(html: String, url: String): String {
@@ -221,7 +237,8 @@ object FullText {
             org.jsoup.Jsoup.parse(html).apply { outputSettings().prettyPrint(false); select(".credit-caption").remove() }.outerHtml()
         } else html
         if (listOf("Find more of our programs", "pcm.adswizz.com", "Our weekly",
-                "Support public media with NPR+", "Follow:", "Merch:").none { it in body }) return body
+                "Support public media", "Interested in more", "Spotify and Apple Podcasts",
+                "Connect with The Indicator", "Indicator newsletter", "Follow:", "Merch:").none { it in body }) return body
         val breaks = if (nprBreak.containsMatchIn(body)) nprBreak else Regex("""\r?\n""")
         var start = 0
         val chunks = (breaks.findAll(body).map { it.range.first to it.range.last + 1 } +
@@ -229,7 +246,7 @@ object FullText {
             val range = start until end
             start = next
             val label = org.jsoup.parser.Parser.unescapeEntities(nprInline.replace(body.substring(range), ""), false)
-                .replace(nprSpace, " ").trim(' ', '-', '•')
+                .replace(nprSpace, " ").trim(' ', '-', '•', '–', '—')
             if (label.isEmpty()) null else range to label
         }.toList()
         val labels = chunks.map { it.second }
@@ -413,6 +430,7 @@ object FullText {
         if (hostIs(host, "rebelnews.com")) doc.select("section.posts-profile").remove()
         if (hostIs(host, "thepostmillennial.com")) doc.select("section.contributions-container").remove()
         doc.select("script, style, nav, header, footer, aside, form, iframe, noscript, button, select, textarea").remove()
+        doc.select(".skip-link, a.skiplink").remove()
         if (hostIs(host, "theregister.com", "theregister.co.uk")) registerExtract(doc, url, host)?.let { return it }
         val candidates = doc.select("article, main, div, section")
         val scores = mutableMapOf<org.jsoup.nodes.Element, Double>()

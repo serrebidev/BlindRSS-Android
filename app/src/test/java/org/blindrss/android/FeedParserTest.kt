@@ -70,4 +70,38 @@ class NprBoilerplateTest {
         }
         assertTrue(FullText.stripNprBoilerplate(html, "https://example.org/story") == html)
     }
+
+    @Test fun removesShortWaveAndIndicatorFurniture() {
+        val shortWave = """<p>Two scientists take us through science fiction.</p>
+            <p><em>Interested in more science in pop culture? Email us your question at </em><a href="mailto:shortwave@npr.org"><em>shortwave@npr.org</em></a><em>.</em></p>
+            <p><em>Support public media with NPR+ and enjoy perks for over 25 podcasts like this one. This show's perks include sponsor-free listening. Learn more at </em><a href="http://plus.npr.org"><em>plus.npr.org</em></a><em>.</em></p>
+            <p><em>Listen to Short Wave on </em><a href="https://n.pr/3HOQKeK"><em>Spotify</em></a><em> and </em><a href="https://n.pr/3WA9vqh"><em>Apple Podcasts</em></a><em>.</em></p>
+            <p>This episode was produced by Rachel Carlson.</p>"""
+        val cleanSw = FullText.stripNprBoilerplate(shortWave, "https://www.npr.org/2026/12/18/nx-s1-6080216/dune")
+        assertTrue("Two scientists" in cleanSw && "produced by Rachel Carlson" in cleanSw)
+        for (junk in listOf("Interested in more", "shortwave@npr.org", "Support public media", "Listen to Short Wave", "Spotify")) {
+            assertTrue(junk !in cleanSw)
+        }
+
+        val indicator = """<p>Indicators of the week reporting.<br><br>Fact checking by Leyla Doss<br><br>
+            <strong>Connect with The Indicator from Planet Money</strong> <br>
+            -<a href="https://npr.org/indicatornewsletter">The Indicator newsletter</a> - a weekly roundup of news, ideas and staff picks <br>
+            -<a href="https://www.instagram.com/planetmoney/">Instagram</a>, <a href="https://www.tiktok.com/@planetmoney">TikTok</a> and <a href="https://www.youtube.com/playlist">YouTube</a> <br>
+            -Find the <a href="https://lnk.to/book">Planet Money book</a> <br>
+            -Find the <a href="https://shopnpr.org/game">Planet Money game, Sell Me A Sasquatch</a>, and other merch at the <a href="https://shopnpr.org/search">NPR Shop</a>!<br><br>
+            Support public media by <a href="https://plus.npr.org/planetmoney">subscribing to NPR+</a> and enjoy perks for over 25 podcasts like this one. This show's perks include sponsor-free listening. Learn more at <a href="http://plus.npr.org">plus.npr.org</a>.</p>"""
+        val cleanInd = FullText.stripNprBoilerplate(indicator, "https://www.npr.org/2026/12/18/nx-s1-6083959/holiday")
+        val hbText = "Skip to content\nSkip to footer\nThe story of modern American life is a story of stuff.\nHe taped a Skip to content sign to the door."
+        val cleanHb = FullText.stripSkipLinkLines(hbText)
+        assertTrue("The story of modern American life" in cleanHb)
+        assertTrue("He taped a Skip to content sign to the door." in cleanHb)
+        assertTrue(cleanHb.lines().none { it.trim() == "Skip to content" || it.trim() == "Skip to footer" })
+        val hbHtml = """<div id="page"><a class="skip-link visually-hidden-focusable" href="#primary">Skip to content</a><a class="skip-link visually-hidden-focusable" href="#footer">Skip to footer</a><article><p>The story of modern American life is a story of stuff, and our houses are bigger than ever today.</p></article></div>"""
+        val extracted = FullText.extract(hbHtml, "https://hiddenbrain.org/")
+        assertTrue("Skip to content" !in extracted && "Skip to footer" !in extracted)
+        assertTrue("Indicators of the week" in cleanInd && "Fact checking by Leyla Doss" in cleanInd)
+        for (junk in listOf("Connect with The Indicator", "Indicator newsletter", "Sell Me A Sasquatch", "Support public media", "sponsor-free")) {
+            assertTrue(junk !in cleanInd)
+        }
+    }
 }

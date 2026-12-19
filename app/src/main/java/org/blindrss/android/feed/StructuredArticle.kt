@@ -152,6 +152,7 @@ object StructuredArticle {
             // or a promo-heavy article would count as "too much text lost"
             // and fall back to plain for no structural reason.
             FullText.stripAndroidAuthorityPromo(doc)
+            doc.select(".skip-link, a.skiplink").remove()
             val body = doc.body()
             body.select(skipTags.joinToString(", ")).remove()
             val w = Walker(baseUrl, p)
