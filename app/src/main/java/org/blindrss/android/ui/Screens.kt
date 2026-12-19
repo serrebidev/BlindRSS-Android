@@ -49,7 +49,7 @@ import java.util.Date
 fun shareText(ctx: android.content.Context, title: String, url: String) {
     ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "$title\n$url"), "Share article"))
 }
-fun stripHtml(h: String) = FullText.toPlain(h)
+fun stripHtml(h: String, url: String = "") = FullText.toPlain(FullText.stripNprBoilerplate(h, url))
 
 @Composable
 fun LiveAnnouncer(vm: AppViewModel) {
@@ -499,8 +499,9 @@ fun ReaderScreen(nav: NavController, vm: AppViewModel, articleId: String) {
             val a = article
             if (a == null) { Text("Loading article") } else {
                 LaunchedEffect(a.id) { if (!a.isRead) vm.setRead(a, true)
-                    if (vm.repo.settings.articleOpenMode.first() == "FULL_TEXT" && fullText == null) { loadingFull = true; vm.loadFullText(a) { t -> if (t != null && stripHtml(t).length > stripHtml(a.content.ifBlank { a.description }).length) fullText = t; loadingFull = false } } }
-                val bodyHtml = fullText ?: a.content.ifBlank { a.description }
+                    if (vm.repo.settings.articleOpenMode.first() == "FULL_TEXT" && fullText == null) { loadingFull = true; vm.loadFullText(a) { t -> if (t != null && stripHtml(t, a.url).length > stripHtml(a.content.ifBlank { a.description }, a.url).length) fullText = t; loadingFull = false } } }
+                val rawBody = fullText ?: a.content.ifBlank { a.description }
+                val bodyHtml = remember(rawBody, a.url) { FullText.stripNprBoilerplate(rawBody, a.url) }
                 // Reader presentation toggles (Settings > Reading; off by default).
                 val rBullets by vm.repo.settings.readerBullets.collectAsState(false)
                 val rQuotes by vm.repo.settings.readerQuotes.collectAsState(false)

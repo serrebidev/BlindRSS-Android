@@ -52,3 +52,22 @@ class FeedParserTest {
         assertEquals(listOf(0L to "Intro", 95500L to "Main"), ch) }
     @Test fun stableIdDeterministic() { assertEquals(FeedParser.stableId("https://e.com/f", "g1"), FeedParser.stableId("https://e.com/f", "g1")) }
 }
+
+
+class NprBoilerplateTest {
+    @Test fun removesPodcastFurnitureAndRetainsArticleLinks() {
+        val html = """<p>Reporting before.<br><a href="https://example.org/book">Our book</a><br>
+            <em>- Our weekly longform </em><a href="/newsletter">Planet Money newsletter</a></p>
+            <p><strong>Follow:</strong><br>- Instagram<br>- TikTok<br>- YouTube<br>- Facebook</p>
+            <p>Merch:</p><ul><li>NPR Shop</li></ul>
+            <p>See pcm.adswizz.com for information about our collection and use of personal data for sponsorship and to manage your podcast sponsorship preferences.<br>NPR Privacy Policy</p>
+            <p>Production credits after.</p>"""
+        val clean = FullText.stripNprBoilerplate(html, "https://www.npr.org/nx-s1-6084341")
+        assertTrue("https://example.org/book" in clean)
+        assertTrue("Reporting before." in clean && "Production credits after." in clean)
+        for (junk in listOf("newsletter", "Follow:", "Merch:", "Privacy Policy", "adswizz")) {
+            assertTrue(junk !in clean)
+        }
+        assertTrue(FullText.stripNprBoilerplate(html, "https://example.org/story") == html)
+    }
+}

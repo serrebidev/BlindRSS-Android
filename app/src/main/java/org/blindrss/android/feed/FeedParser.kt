@@ -200,6 +200,57 @@ object FullText {
             .joinToString("\n")
     }
 
+    private val nprBreak = Regex("""</?(?:p|div|ul|ol|li|br|section|h[1-6])\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val nprInline = Regex("<[^>]+>")
+    private val nprSpace = Regex("""[\s\p{Z}]+""")
+    private val nprAdsWizz = "See pcm.adswizz.com for information about our collection and use of personal data for sponsorship and to manage your podcast sponsorship preferences."
+    private val nprGroups = mapOf(
+        "Follow:" to listOf("Instagram", "TikTok", "YouTube", "Facebook"),
+        "Merch:" to listOf("NPR Shop"),
+        nprAdsWizz to listOf("NPR Privacy Policy"),
+    )
+    private val nprPromo = Regex(
+        """Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.""" +
+        """|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)""" +
+        """|Support public media with NPR\+ and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include bonus episodes and sponsor-free listening\. Learn more at\s*plus\.npr\.org\."""
+    )
+
+    fun stripNprBoilerplate(html: String, url: String): String {
+        if (!hostIs(hostOf(url), "npr.org")) return html
+        val body = if ("credit-caption" in html) {
+            org.jsoup.Jsoup.parse(html).apply { outputSettings().prettyPrint(false); select(".credit-caption").remove() }.outerHtml()
+        } else html
+        if (listOf("Find more of our programs", "pcm.adswizz.com", "Our weekly",
+                "Support public media with NPR+", "Follow:", "Merch:").none { it in body }) return body
+        val breaks = if (nprBreak.containsMatchIn(body)) nprBreak else Regex("""\r?\n""")
+        var start = 0
+        val chunks = (breaks.findAll(body).map { it.range.first to it.range.last + 1 } +
+            sequenceOf(body.length to body.length)).mapNotNull { (end, next) ->
+            val range = start until end
+            start = next
+            val label = org.jsoup.parser.Parser.unescapeEntities(nprInline.replace(body.substring(range), ""), false)
+                .replace(nprSpace, " ").trim(' ', '-', '•')
+            if (label.isEmpty()) null else range to label
+        }.toList()
+        val labels = chunks.map { it.second }
+        val drop = mutableSetOf<Int>()
+        for ((index, label) in labels.withIndex()) {
+            val group = nprGroups[label]
+            if (group != null && labels.drop(index + 1).take(group.size) == group) {
+                drop.addAll(index..index + group.size)
+            } else if (label == nprAdsWizz || nprPromo.matches(label)) {
+                drop.add(index)
+            }
+        }
+        if (drop.isEmpty()) return body
+        val cleaned = StringBuilder(body)
+        for (index in drop.sortedDescending()) {
+            val range = chunks[index].first
+            cleaned.delete(range.first, range.last + 1)
+        }
+        return cleaned.toString().replace(Regex("""<li\b[^>]*>\s*</li>""", RegexOption.IGNORE_CASE), "")
+    }
+
     private fun stripQuizzes(doc: org.jsoup.nodes.Document) {
         val radios = doc.select("input").filter { it.attr("type").equals("radio", true) && it.attr("name").isNotBlank() }
         if (radios.map { it.attr("name") }.distinct().size < 3) return
@@ -356,7 +407,7 @@ object FullText {
     fun extract(html: String): String = extract(html, "")
     fun extract(html: String, url: String): String {
         val host = hostOf(url)
-        val doc = org.jsoup.Jsoup.parse(html)
+        val doc = org.jsoup.Jsoup.parse(stripNprBoilerplate(html, url))
         stripQuizzes(doc)
         stripAndroidAuthorityPromo(doc)
         if (hostIs(host, "rebelnews.com")) doc.select("section.posts-profile").remove()

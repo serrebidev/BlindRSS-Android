@@ -147,7 +147,7 @@ object StructuredArticle {
     fun parse(html: String, baseUrl: String, p: FullText.Presentation = FullText.Presentation()): List<Part>? {
         if (html.isBlank()) return emptyList()
         return try {
-            val doc = Jsoup.parseBodyFragment(html)
+            val doc = Jsoup.parseBodyFragment(FullText.stripNprBoilerplate(html, baseUrl))
             // Drop the Android Authority promo before the coverage check,
             // or a promo-heavy article would count as "too much text lost"
             // and fall back to plain for no structural reason.
