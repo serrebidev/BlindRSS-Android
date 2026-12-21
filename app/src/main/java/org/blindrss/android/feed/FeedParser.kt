@@ -231,8 +231,24 @@ object FullText {
         """|Find the Planet Money game, Sell Me A Sasquatch, and other merch at the NPR Shop!"""
     )
 
+    // This American Life's podcast feed wraps every episode's show notes in
+    // two pieces of furniture: a subscription pitch as the second paragraph
+    // ("Become a This American Life Partner to listen ad-free and receive
+    // regular bonus episodes." plus a seasonal tail - a holiday-gift sentence
+    // in December) and a sign-off line ("Transcripts are available at
+    // thisamericanlife.org / This American Life privacy policy. / Learn more
+    // about sponsor message choices."). Match the stable openings and drop
+    // the whole block each time; the wording after the opening changes.
+    private val talPromo = Regex(
+        """Become a This American Life Partner to listen ad-free.*""" +
+        """|Transcripts are available at thisamericanlife\.org.*""",
+        RegexOption.DOT_MATCHES_ALL
+    )
+
     fun stripNprBoilerplate(html: String, url: String): String {
-        if (!hostIs(hostOf(url), "npr.org")) return html
+        val host = hostOf(url)
+        if (hostIs(host, "thisamericanlife.org")) return stripTalBoilerplate(html)
+        if (!hostIs(host, "npr.org")) return html
         val body = if ("credit-caption" in html) {
             org.jsoup.Jsoup.parse(html).apply { outputSettings().prettyPrint(false); select(".credit-caption").remove() }.outerHtml()
         } else html
@@ -261,6 +277,28 @@ object FullText {
         }
         if (drop.isEmpty()) return body
         val cleaned = StringBuilder(body)
+        for (index in drop.sortedDescending()) {
+            val range = chunks[index].first
+            cleaned.delete(range.first, range.last + 1)
+        }
+        return cleaned.toString().replace(Regex("""<li\b[^>]*>\s*</li>""", RegexOption.IGNORE_CASE), "")
+    }
+
+    private fun stripTalBoilerplate(html: String): String {
+        if (listOf("This American Life Partner", "Transcripts are available at").none { it in html }) return html
+        val breaks = if (nprBreak.containsMatchIn(html)) nprBreak else Regex("""\r?\n""")
+        var start = 0
+        val chunks = (breaks.findAll(html).map { it.range.first to it.range.last + 1 } +
+            sequenceOf(html.length to html.length)).mapNotNull { (end, next) ->
+            val range = start until end
+            start = next
+            val label = org.jsoup.parser.Parser.unescapeEntities(nprInline.replace(html.substring(range), ""), false)
+                .replace(nprSpace, " ").trim(' ', '-', '\u2022', '\u2013', '\u2014')
+            if (label.isEmpty()) null else range to label
+        }.toList()
+        val drop = chunks.indices.filter { talPromo.matches(chunks[it].second) }.toSet()
+        if (drop.isEmpty()) return html
+        val cleaned = StringBuilder(html)
         for (index in drop.sortedDescending()) {
             val range = chunks[index].first
             cleaned.delete(range.first, range.last + 1)
