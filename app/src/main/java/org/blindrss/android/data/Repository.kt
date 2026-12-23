@@ -704,8 +704,39 @@ class Repository(val ctx: Context) {
     // provider category (syncWith).
     suspend fun renameCategory(old: String, newLeaf: String) = withContext(Dispatchers.IO) {
         val oldSegs = FolderPath.decode(old)
+        propagateCategoryRename(oldSegs, newLeaf)
         val newSegs = folders.renameBranch(oldSegs, newLeaf)
         remapDeleteTarget(oldSegs, newSegs) }
+
+    // Hosted branches change on the provider first and are verified there;
+    // the local rewrite lands only after that succeeds, so a failure leaves
+    // the local library unchanged (iOS parity). Local-only branches skip
+    // this. The provider feeds in the branch are matched against a fresh
+    // server subscription list: one missing there means the mirror is
+    // stale and nothing changes anywhere.
+    private suspend fun hostedBranchRefs(p: org.blindrss.android.providers.SyncProvider, segs: List<String>): List<org.blindrss.android.providers.RemoteFeed>? {
+        val hosted = feeds.all().filter { it.remoteId != null && FolderPath.isAtOrUnder(FolderPath.decode(it.category), segs) }
+        if (hosted.isEmpty()) return null
+        if (FolderPath.isRoot(segs)) throw java.io.IOException("${p.typeName} has no Uncategorized folder to rename or delete. Change it on your server.")
+        val branch = FolderPath.display(segs)
+        val server = p.fetchFeeds().associateBy { it.remoteId }
+        return hosted.map { f -> server[f.remoteId] ?: throw java.io.IOException("A feed in $branch is not on ${p.typeName} yet; sync first, nothing was changed") }
+    }
+
+    private suspend fun propagateCategoryRename(oldSegs: List<String>, newLeaf: String) {
+        val p = buildProvider() ?: return
+        val refs = hostedBranchRefs(p, oldSegs) ?: return
+        val branch = FolderPath.display(oldSegs)
+        val newBranch = FolderPath.display(oldSegs.dropLast(1) + FolderPath.sanitizeLeaf(newLeaf))
+        // Inoreader folder names cannot contain slashes, so a nested
+        // destination is refused before any network use (iOS parity).
+        if (p is org.blindrss.android.providers.InoreaderProvider) for (r in refs) {
+            val rewritten = org.blindrss.android.providers.categoryLabelRewrite(r.category, branch, newBranch)
+            if (rewritten != null && rewritten.contains(" / "))
+                throw java.io.IOException("Inoreader folder names cannot contain slashes, so $branch cannot be renamed to $newBranch there; nothing was changed")
+        }
+        p.renameCategory(branch, newBranch, refs)
+    }
     suspend fun createFolder(parentPath: String, leaf: String): List<String> = withContext(Dispatchers.IO) {
         folders.createFolder(if (parentPath.isBlank()) emptyList() else FolderPath.decode(parentPath), leaf) }
     suspend fun moveFolder(old: String, newParentPath: String): List<String> = withContext(Dispatchers.IO) {
@@ -713,9 +744,24 @@ class Repository(val ctx: Context) {
         val newSegs = folders.moveBranch(oldSegs, if (newParentPath.isBlank()) emptyList() else FolderPath.decode(newParentPath))
         remapDeleteTarget(oldSegs, newSegs); newSegs }
     suspend fun deleteCategory(name: String) = withContext(Dispatchers.IO) {
-        val mapping = folders.deleteBranch(FolderPath.decode(name))
+        val segs = FolderPath.decode(name)
+        var partial: org.blindrss.android.providers.CategoryPartialDeleteException? = null
+        val p = buildProvider()
+        if (p != null) {
+            val refs = hostedBranchRefs(p, segs)
+            if (refs != null) {
+                // Provider first, verified there; the local delete lands
+                // only after that succeeds. A partial delete (feeds safe
+                // in Uncategorized, empty folder left behind) still lands
+                // locally to match the server, then the error surfaces.
+                try { p.deleteCategory(FolderPath.display(segs), refs) }
+                catch (e: org.blindrss.android.providers.CategoryPartialDeleteException) { partial = e }
+            }
+        }
+        val mapping = folders.deleteBranch(segs)
         val cur = FolderPath.decode(settings.deleteMoveTarget.first())
-        mapping[cur]?.let { settings.setDeleteBehaviour(settings.deleteBehaviour.first(), FolderPath.encode(it)) } }
+        mapping[cur]?.let { settings.setDeleteBehaviour(settings.deleteBehaviour.first(), FolderPath.encode(it)) }
+        partial?.let { throw it } }
     private suspend fun remapDeleteTarget(old: List<String>, newSegs: List<String>) {
         FolderPath.remap(FolderPath.decode(settings.deleteMoveTarget.first()), old, newSegs)
             ?.let { settings.setDeleteBehaviour(settings.deleteBehaviour.first(), FolderPath.encode(it)) } }

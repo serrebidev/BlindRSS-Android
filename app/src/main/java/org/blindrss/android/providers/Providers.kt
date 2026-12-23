@@ -8,6 +8,23 @@ import java.io.IOException
 import java.net.URLEncoder
 
 data class RemoteFeed(val remoteId: String, val title: String, val url: String, val category: String)
+
+// A category delete that left the provider half-changed in the safe
+// direction: the feeds are already in Uncategorized on the server and only
+// an empty category was left behind. Callers update the local library to
+// match the server, then still surface this error.
+class CategoryPartialDeleteException(message: String) : IOException(message)
+
+// Segment-aware prefix rewrite of a display path ("A / B"): [label]
+// rewritten when the [branch] path becomes [newBranch], or null when the
+// label is not the branch or under it. Shared by the providers that file
+// feeds under folder labels or category titles.
+fun categoryLabelRewrite(label: String, branch: String, newBranch: String): String? {
+    fun segs(path: String) = path.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }
+    val l = segs(label); val b = segs(branch); val n = segs(newBranch)
+    if (b.isEmpty() || l.size < b.size || l.subList(0, b.size) != b) return null
+    return (n + l.drop(b.size)).joinToString(" / ")
+}
 data class RemoteArticle(val remoteId: String, val feedRemoteId: String, val title: String, val url: String, val content: String, val date: Long, val author: String, val isRead: Boolean, val isFavorite: Boolean, val mediaUrl: String? = null)
 
 interface SyncProvider {
@@ -22,6 +39,13 @@ interface SyncProvider {
     suspend fun removeFeed(remoteId: String, category: String)
     // Rename and move a subscription on the server. Only changed values are sent.
     suspend fun updateFeed(remoteId: String, oldTitle: String, title: String, oldCategory: String, category: String) { throw IOException("$typeName cannot rename or move feeds. Change them on your server.") }
+    // Rename or delete a hosted category on the server. [feeds] are the
+    // branch's provider feeds with their server-side categories (from
+    // fetchFeeds). Implementations verify the change against a fresh
+    // subscription list and roll back on failure, because the edit
+    // endpoints can answer a bare OK for a refusal.
+    suspend fun renameCategory(branch: String, newBranch: String, feeds: List<RemoteFeed>) { throw IOException("$typeName cannot rename or delete categories. Change them on your server.") }
+    suspend fun deleteCategory(branch: String, feeds: List<RemoteFeed>) { throw IOException("$typeName cannot rename or delete categories. Change them on your server.") }
     suspend fun markFeedRead(remoteId: String)
     suspend fun markAllRead()
     // Every unread item id on the server, when the API lists them cheaply. Local copies missing from it are marked read.
@@ -37,7 +61,7 @@ interface SyncProvider {
 abstract class BaseHttp {
     // Credential headers never follow a redirect to another host (FetchIdentity.stripCrossHostCredentials).
     protected val client = OkHttpClient.Builder().addNetworkInterceptor(org.blindrss.android.settings.FetchIdentity.crossHostCredentialStripper).build()
-    protected fun req(url: String, auth: Pair<String, String>? = null, method: String = "GET", body: RequestBody? = null, form: Map<String, String>? = null): String {
+    protected open fun req(url: String, auth: Pair<String, String>? = null, method: String = "GET", body: RequestBody? = null, form: Map<String, String>? = null): String {
         val b = Request.Builder().url(url)
         auth?.let { b.header(it.first, it.second) }
         val rb = when {
@@ -98,6 +122,92 @@ open class GReaderProvider(val base: String, private val user: String, private v
     }
     override suspend fun markFeedRead(remoteId: String) { req("$base/mark-all-as-read", authHeader(), "POST", form = mapOf("s" to remoteId, "T" to editTok(), "output" to "json")) }
     override suspend fun markAllRead() = markFeedRead("user/-/state/com.google/reading-list")
+
+    // The rename-tag destination for a rewritten label: the full label for
+    // most Google Reader servers; Inoreader overrides with the bare name.
+    protected open fun destLabel(rewritten: String): String = "user/-/label/$rewritten"
+
+    private data class CategoryExpectation(val feed: RemoteFeed, val oldLabel: String, val newLabel: String)
+
+    private fun subscriptionLabels(): Map<String, List<String>> =
+        parseSubscriptionLabels(req("$base/subscription/list?output=json", authHeader()))
+
+    // Every feed must exist on the server carrying the label the local
+    // library believes it has, or the mirror is stale and nothing changes.
+    private fun categoryPreflight(branch: String, feeds: List<RemoteFeed>, newBranch: String?): Pair<List<CategoryExpectation>, Map<String, List<String>>> {
+        val subs = subscriptionLabels()
+        val expected = feeds.map { f ->
+            val labels = subs[f.remoteId] ?: throw IOException("$typeName: a feed in $branch is missing on the server; sync first, nothing was changed")
+            if (f.category !in labels) throw IOException("$typeName: a feed in $branch is filed under ${labels.firstOrNull() ?: "nothing"} on the server, not ${f.category}; sync first, nothing was changed")
+            val newLabel = if (newBranch == null) f.category else categoryLabelRewrite(f.category, branch, newBranch)
+                ?: throw IOException("$typeName: the folder ${f.category} is not under $branch on the server; sync first, nothing was changed")
+            CategoryExpectation(f, f.category, newLabel)
+        }
+        return expected to subs
+    }
+
+    private fun verifyRestored(expected: List<CategoryExpectation>): Boolean {
+        val after = try { subscriptionLabels() } catch (_: Exception) { return false }
+        return expected.all { e -> after[e.feed.remoteId]?.contains(e.oldLabel) == true }
+    }
+
+    // rename-tag and disable-tag act on folder labels; both can answer a
+    // bare OK for a refusal, so the change is verified against a fresh
+    // subscription list and rolled back when verification fails (iOS parity).
+    override suspend fun renameCategory(branch: String, newBranch: String, feeds: List<RemoteFeed>) {
+        val (expected, subs) = categoryPreflight(branch, feeds, newBranch)
+        val destinations = expected.map { it.newLabel }.toSet()
+        for ((_, labels) in subs) for (label in labels) if (label in destinations)
+            throw IOException("$typeName already has a folder named $label; nothing was changed")
+        val completed = mutableListOf<CategoryExpectation>()
+        try {
+            for (old in expected.map { it.oldLabel }.distinct().sorted()) {
+                val rewritten = categoryLabelRewrite(old, branch, newBranch)!!
+                req("$base/rename-tag", authHeader(), "POST", form = mapOf("s" to "user/-/label/$old", "dest" to destLabel(rewritten), "T" to editTok(), "output" to "json"))
+                completed += expected.filter { it.oldLabel == old }
+            }
+            val after = subscriptionLabels()
+            for (e in expected) {
+                val labels = after[e.feed.remoteId] ?: throw IOException("$typeName: could not verify the renamed folder")
+                if (e.newLabel !in labels || e.oldLabel in labels) throw IOException("$typeName: could not verify the renamed folder")
+            }
+        } catch (ex: Exception) {
+            var sentBack = true
+            val seen = mutableSetOf<String>()
+            for (old in completed.map { it.oldLabel }.reversed()) {
+                if (!seen.add(old)) continue
+                val rewritten = categoryLabelRewrite(old, branch, newBranch) ?: run { sentBack = false; continue }
+                try { req("$base/rename-tag", authHeader(), "POST", form = mapOf("s" to "user/-/label/$rewritten", "dest" to destLabel(old), "T" to editTok(), "output" to "json")) }
+                catch (_: Exception) { sentBack = false }
+            }
+            if (sentBack && verifyRestored(expected)) throw IOException("$typeName would not rename $branch to $newBranch; the change was rolled back on the server")
+            throw IOException("$typeName would not rename $branch to $newBranch, and rolling it back failed; check the folders on the server")
+        }
+    }
+
+    override suspend fun deleteCategory(branch: String, feeds: List<RemoteFeed>) {
+        val (expected, _) = categoryPreflight(branch, feeds, null)
+        val completed = mutableListOf<String>()
+        try {
+            for (label in expected.map { it.oldLabel }.distinct().sorted()) {
+                req("$base/disable-tag", authHeader(), "POST", form = mapOf("s" to "user/-/label/$label", "T" to editTok(), "output" to "json"))
+                completed += label
+            }
+            val after = subscriptionLabels()
+            for (e in expected) {
+                val now = after[e.feed.remoteId] ?: throw IOException("$typeName: could not verify the deleted folder")
+                if (e.oldLabel in now) throw IOException("$typeName: could not verify the deleted folder")
+            }
+        } catch (ex: Exception) {
+            var restored = true
+            for (e in expected) if (e.oldLabel in completed) {
+                try { req("$base/subscription/edit", authHeader(), "POST", form = mapOf("s" to e.feed.remoteId, "ac" to "edit", "a" to "user/-/label/${e.oldLabel}", "T" to editTok(), "output" to "json")) }
+                catch (_: Exception) { restored = false }
+            }
+            if (restored && verifyRestored(expected)) throw IOException("$typeName would not delete $branch; the change was rolled back on the server")
+            throw IOException("$typeName would not delete $branch, and rolling it back failed; check the folders on the server")
+        }
+    }
     companion object {
         // Users paste the FreshRSS API root (…/api/greader.php); the reader endpoints live under /reader/api/0.
         fun freshRssBase(url: String): String { val u = url.trim().trimEnd('/'); return if (u.endsWith("/reader/api/0")) u else "$u/reader/api/0" }
@@ -115,6 +225,13 @@ open class GReaderProvider(val base: String, private val user: String, private v
             return (0 until arr.length()).map { val o = arr.getJSONObject(it)
                 val cat = o.optJSONArray("categories")?.let { c -> if (c.length() > 0) c.getJSONObject(0).optString("label", "Uncategorized") else null } ?: "Uncategorized"
                 RemoteFeed(o.getString("id"), o.optString("title"), o.optString("url"), cat) }
+        }
+        // All folder labels per subscription (parseSubscriptions keeps only the first).
+        fun parseSubscriptionLabels(raw: String): Map<String, List<String>> {
+            val arr = JSONObject(raw).optJSONArray("subscriptions") ?: JSONArray()
+            return (0 until arr.length()).associate { i -> val o = arr.getJSONObject(i)
+                val cats = o.optJSONArray("categories")
+                o.getString("id") to (if (cats == null) emptyList() else (0 until cats.length()).map { cats.getJSONObject(it).optString("label") }.filter { it.isNotEmpty() }) }
         }
         fun parseItems(raw: String): List<RemoteArticle> {
             val items = JSONObject(raw).optJSONArray("items") ?: JSONArray()
@@ -134,7 +251,7 @@ class FreshRssProvider(base: String, user: String, pass: String) : GReaderProvid
 class BazQuxProvider(user: String, pass: String) : GReaderProvider("https://www.bazqux.com/reader/api/0", user, pass, "BazQux")
 class TheOldReaderProvider(user: String, pass: String) : GReaderProvider("https://theoldreader.com/reader/api/0", user, pass, "The Old Reader")
 
-class InoreaderProvider(private var accessToken: String, private val appId: String, private val appKey: String, val refreshToken: String, private val onTokens: suspend (String, String) -> Unit = { _, _ -> }) : GReaderProvider("https://www.inoreader.com/reader/api/0", "", "", "Inoreader") {
+open class InoreaderProvider(private var accessToken: String, private val appId: String, private val appKey: String, val refreshToken: String, private val onTokens: suspend (String, String) -> Unit = { _, _ -> }) : GReaderProvider("https://www.inoreader.com/reader/api/0", "", "", "Inoreader") {
     override fun authHeader(): Pair<String, String> = "Authorization" to "Bearer $accessToken"
     companion object {
         const val AUTH_URL = "https://www.inoreader.com/oauth2/auth"
@@ -168,6 +285,10 @@ class InoreaderProvider(private var accessToken: String, private val appId: Stri
     override suspend fun updateFeed(remoteId: String, oldTitle: String, title: String, oldCategory: String, category: String) = authed { super.updateFeed(remoteId, oldTitle, title, oldCategory, category) }
     override suspend fun markFeedRead(remoteId: String) = authed { super.markFeedRead(remoteId) }
     override suspend fun markAllRead() = authed { super.markAllRead() }
+    // Inoreader takes the bare new folder name as the rename-tag dest.
+    override fun destLabel(rewritten: String): String = rewritten
+    override suspend fun renameCategory(branch: String, newBranch: String, feeds: List<RemoteFeed>) = authed { super.renameCategory(branch, newBranch, feeds) }
+    override suspend fun deleteCategory(branch: String, feeds: List<RemoteFeed>) = authed { super.deleteCategory(branch, feeds) }
 }
 
 class BaseHttpPub : BaseHttp() {
@@ -175,11 +296,11 @@ class BaseHttpPub : BaseHttp() {
 }
 
 // cursor: changed_at (epoch seconds) of the last sync; 0 = first sync. After a sync, nextCursor holds the new value.
-class MinifluxProvider(private val server: String, private val apiKey: String, private val cursor: Long = 0) : BaseHttp(), SyncProvider {
+open class MinifluxProvider(private val server: String, private val apiKey: String, private val cursor: Long = 0) : BaseHttp(), SyncProvider {
     override val typeName = "Miniflux"
     private val root = server.removeSuffix("/v1").trimEnd('/')
     private fun auth() = "X-Auth-Token" to apiKey
-    override var nextCursor: Long? = null; private set
+    final override var nextCursor: Long? = null; private set
     override suspend fun testLogin(): String { val u = req("$root/v1/me", auth()); return "Miniflux user: ${JSONObject(u).optString("username", "ok")}" }
     override suspend fun fetchFeeds(): List<RemoteFeed> {
         val arr = JSONArray(req("$root/v1/feeds", auth()))
@@ -268,6 +389,63 @@ class MinifluxProvider(private val server: String, private val apiKey: String, p
     override suspend fun markFeedRead(remoteId: String) { req("$root/v1/feeds/$remoteId/mark-all-as-read", auth(), "PUT") }
     override suspend fun markAllRead() { val me = JSONObject(req("$root/v1/me", auth())); req("$root/v1/users/${me.getLong("id")}/mark-all-as-read", auth(), "PUT") }
     suspend fun fetchFullContent(remoteId: String): String { val j = JSONObject(req("$root/v1/entries/$remoteId/fetch-content", auth())); return j.optString("content") }
+
+    private fun categoryIdOrNull(title: String): Long? {
+        val cats = JSONArray(req("$root/v1/categories", auth()))
+        for (i in 0 until cats.length()) cats.getJSONObject(i).let { if (it.optString("title").equals(title, ignoreCase = true)) return it.getLong("id") }
+        return null
+    }
+    private fun categoryTitles(): List<String> {
+        val cats = JSONArray(req("$root/v1/categories", auth()))
+        return (0 until cats.length()).map { cats.getJSONObject(it).optString("title") }
+    }
+    private fun putCategory(id: Long, title: String) {
+        req("$root/v1/categories/$id", auth(), "PUT", JSONObject().put("title", title).toString().toRequestBody("application/json".toMediaType()))
+    }
+
+    override suspend fun renameCategory(branch: String, newBranch: String, feeds: List<RemoteFeed>) {
+        val pairs = feeds.map { it.category }.distinct().map { old ->
+            val new = categoryLabelRewrite(old, branch, newBranch)
+                ?: throw IOException("$typeName: the folder $old is not under $branch on the server; sync first, nothing was changed")
+            old to new }
+        val ids = pairs.map { (old, _) ->
+            categoryIdOrNull(old) ?: throw IOException("$typeName: the folder $old is missing on the server; sync first, nothing was changed") }
+        val done = mutableListOf<Pair<String, String>>()
+        try {
+            for ((i, pair) in pairs.withIndex()) {
+                if (pair.first == pair.second) continue
+                putCategory(ids[i], pair.second); done += pair
+            }
+            val titles = categoryTitles()
+            for ((old, new) in pairs) if (new !in titles || old in titles) throw IOException("$typeName: could not verify the renamed folder")
+        } catch (ex: Exception) {
+            var restored = true
+            for ((old, new) in done.reversed()) {
+                try { val id = categoryIdOrNull(new) ?: throw IOException("gone"); putCategory(id, old) } catch (_: Exception) { restored = false }
+            }
+            if (restored) throw IOException("$typeName would not rename $branch to $newBranch; the change was rolled back on the server")
+            throw IOException("$typeName would not rename $branch to $newBranch, and rolling it back failed; check the folders on the server")
+        }
+    }
+
+    // Feeds move to Uncategorized on the server first; only the then-empty
+    // category is deleted. A failed delete after the move is a
+    // CategoryPartialDeleteException: the feeds are safe, an empty category
+    // was left behind (iOS parity).
+    override suspend fun deleteCategory(branch: String, feeds: List<RemoteFeed>) {
+        val titles = feeds.map { it.category }.distinct()
+        for (t in titles) if (categoryLabelRewrite(t, branch, branch) == null)
+            throw IOException("$typeName: the folder $t is not under $branch on the server; sync first, nothing was changed")
+        val uncat = categoryId("Uncategorized")
+        for (title in titles) {
+            val id = categoryIdOrNull(title) ?: throw IOException("$typeName: the folder $title is missing on the server; sync first, nothing was changed")
+            for (f in feeds.filter { it.category == title }) putFeed(f.remoteId, JSONObject().put("category_id", uncat))
+            try { req("$root/v1/categories/$id", auth(), "DELETE") }
+            catch (e: Exception) { throw CategoryPartialDeleteException("$typeName: feeds in $title were moved to Uncategorized, but the empty folder could not be deleted on the server") }
+            if (categoryIdOrNull(title) != null)
+                throw CategoryPartialDeleteException("$typeName: feeds in $title were moved to Uncategorized, but the empty folder could not be deleted on the server")
+        }
+    }
 }
 
 class FeverProvider(private val server: String, private val apiKeyMd5: String) : BaseHttp(), SyncProvider {

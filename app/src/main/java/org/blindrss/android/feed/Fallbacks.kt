@@ -2,11 +2,120 @@ package org.blindrss.android.feed
 
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.util.concurrent.TimeUnit
+
+// Third-party recovery (Jina, Smry, Wayback, Google's Sky proxy) hands the
+// article address to an outside service, so only a public article address may
+// go there: never embedded credentials, a fragment, an intranet/localhost/
+// private host, or a query that could carry a session or signed token.
+// Tracking-only queries are dropped (feeds append utm_* to nearly every
+// link); any other query means the address may identify something private
+// (or a different page once stripped), so recovery is skipped for it.
+// Parity: Python core/article_extractor.py _recovery_url (BlindRSS#63).
+object RecoveryPolicy {
+    private val trackingParamRe = Regex(
+        "^(?:utm_[a-z0-9_]+|fbclid|gclid|dclid|msclkid|yclid|igshid|mc_cid|mc_eid|" +
+        "ncid|cmpid|cmp|ito|ref|ref_src|smid|taid|ocid|at_medium|at_campaign|sr_share|guccounter|rss|feed)$",
+        RegexOption.IGNORE_CASE)
+    private val privateSuffixes = listOf(
+        "localhost", "local", "lan", "internal", "intranet", "corp", "home", "localdomain",
+        "home.arpa", "onion", "test", "invalid")
+    private val numericLabelRe = Regex("^(?:0x[0-9a-f]*|[0-9]+)$", RegexOption.IGNORE_CASE)
+
+    fun isPublicHost(rawHost: String?): Boolean {
+        val host = rawHost?.trim()?.trimEnd('.')?.lowercase().orEmpty()
+        if (host.isEmpty()) return false
+        ipv4Bytes(host)?.let { return isPublicIpv4(it) }
+        if (host.contains(':')) return isPublicIpv6(host)
+        val labels = host.split('.')
+        if (labels.size < 2 || labels.any { it.isEmpty() }) return false // single-label intranet name
+        if (labels.all { numericLabelRe.matches(it) }) return false // non-canonical IP spelling (127.1, 0x7f.0.0.1)
+        return privateSuffixes.none { host == it || host.endsWith(".$it") }
+    }
+
+    // Canonical dotted-quad only; other numeric spellings are refused by the
+    // all-numeric-label check in isPublicHost.
+    private fun ipv4Bytes(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in parts.indices) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+            if (p.length > 1 && p[0] == '0') return null // leading zero: not the canonical spelling
+            val v = p.toInt()
+            if (v > 255) return null
+            out[i] = v
+        }
+        return out
+    }
+
+    private fun isPublicIpv4(b: IntArray): Boolean {
+        val a = b[0]; val c = b[1]
+        return when {
+            a == 0 || a == 10 || a == 127 -> false
+            a == 100 && c in 64..127 -> false // shared address space
+            a == 169 && c == 254 -> false // link local
+            a == 172 && c in 16..31 -> false
+            a == 192 && c == 0 && b[2] == 0 -> false // protocol assignments
+            a == 192 && c == 0 && b[2] == 2 -> false // TEST-NET-1
+            a == 192 && c == 88 && b[2] == 99 -> false
+            a == 192 && c == 168 -> false
+            a == 198 && (c == 18 || c == 19) -> false // benchmarking
+            a == 198 && c == 51 && b[2] == 100 -> false // TEST-NET-2
+            a == 203 && c == 0 && b[2] == 113 -> false // TEST-NET-3
+            a >= 224 -> false // multicast and reserved
+            else -> true
+        }
+    }
+
+    private fun isPublicIpv6(host: String): Boolean {
+        // IP literals only: getByName parses the literal, never a DNS lookup.
+        val addr = try { java.net.InetAddress.getByName(host) } catch (_: Exception) { return false }
+        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress ||
+            addr.isMulticastAddress || addr.isAnyLocalAddress) return false
+        val bytes = addr.address
+        if (bytes.size == 16) {
+            if (bytes.take(12).all { it == 0.toByte() }) return false // :: and ::1 forms
+            // 2001:db8::/32 documentation range
+            if (bytes[0] == 0x20.toByte() && bytes[1] == 0x01.toByte() &&
+                bytes[2] == 0x0d.toByte() && bytes[3] == 0xb8.toByte()) return false
+            // IPv4-mapped ::ffff:a.b.c.d: judge by the embedded IPv4.
+            if (bytes.take(10).all { it == 0.toByte() } && bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte())
+                return isPublicIpv4(IntArray(4) { bytes[12 + it].toInt() and 0xFF })
+        }
+        return true
+    }
+
+    /** The address a third-party recovery service may see for [url], or null. */
+    fun recoveryUrl(url: String): String? {
+        val u = try { java.net.URI((url).trim()) } catch (_: Exception) { return null }
+        val scheme = u.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val host = u.host ?: return null
+        if (!isPublicHost(host)) return null
+        val rawQuery = u.rawQuery
+        if (!rawQuery.isNullOrEmpty()) {
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val key = try { java.net.URLDecoder.decode(pair.substringBefore('='), "UTF-8") } catch (_: Exception) { return null }
+                if (!trackingParamRe.matches(key)) return null
+            }
+        }
+        val port = try { u.port } catch (_: Exception) { return null }
+        val hostPart = if (host.contains(':')) "[${host.lowercase()}]" else host.lowercase().trimEnd('.')
+        val path = u.rawPath?.ifEmpty { "/" } ?: "/"
+        return scheme + "://" + hostPart + (if (port >= 0) ":$port" else "") + path
+    }
+}
 
 // Desktop fetch fallback chain (core/article_extractor.py _fetch_page): when
 // the direct page is blocked or unreadable, try live sources first (Sky's
 // translate proxy, the Jina and Smry readers), then the Wayback Machine.
 // Every body is re-checked so a gate served by a fallback is never shown.
+// Every helper address is built from RecoveryPolicy.recoveryUrl, so the raw
+// article link (credentials, session query, fragment, private host) never
+// reaches a third party, and one deadline bounds the whole chain.
 object FetchFallbacks {
     private val gateMarkers = listOf(
         "attention required! | cloudflare", "checking your browser before accessing", "cf-browser-verification",
@@ -20,21 +129,44 @@ object FetchFallbacks {
         "performing security verification", "uses a security service to protect against malicious bots",
         "while the website verifies you are not a bot", "geo.captcha-delivery.com", "ct.captcha-delivery.com")
 
-    fun looksGated(page: String): Boolean { if (page.length >= 60_000) return false; val l = page.lowercase(); return gateMarkers.any { l.contains(it) } }
+    // Challenge machinery that also ships on ordinary article pages (AWS
+    // WAF's bot-control SDK), so its presence alone proves nothing: such a
+    // page is a gate only when it has almost no visible text, measured after
+    // dropping scripts, so a padded challenge shell still counts while a
+    // real story carrying the SDK still reads. (Python _SCRIPT_GATE_MARKERS.)
+    private val scriptGateMarkers = listOf(
+        "awswafintegration", "captcha.awswaf.com", "awswaf.js", "gokuprops", "aws-waf-token", "px-captcha")
+    private const val SCRIPT_GATE_MAX_VISIBLE = 600
+
+    fun looksGated(page: String): Boolean {
+        val l = page.lowercase()
+        if (scriptGateMarkers.any { l.contains(it) } && visibleTextLength(page) < SCRIPT_GATE_MAX_VISIBLE) return true
+        if (page.length >= 60_000) return false
+        return gateMarkers.any { l.contains(it) }
+    }
+
+    private fun visibleTextLength(page: String): Int {
+        var t = page.replace(Regex("(?is)<(script|style|noscript|template)\\b[^>]*>.*?</\\1>"), " ")
+        t = t.replace(Regex("<[^>]+>"), " ")
+        return t.replace(Regex("\\s+"), " ").trim().length
+    }
 
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
 
     // Sky's Akamai edge refuses apps; Google's English-to-English proxy serves the live page.
     fun skyTranslateUrl(url: String): String? {
-        val u = try { java.net.URI(url) } catch (_: Exception) { return null }
+        val clean = RecoveryPolicy.recoveryUrl(url) ?: return null
+        val u = try { java.net.URI(clean) } catch (_: Exception) { return null }
         if (u.host?.lowercase() != "news.sky.com") return null
-        val tr = "_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
         val path = u.rawPath?.ifEmpty { "/" } ?: "/"
-        return "https://news-sky-com.translate.goog$path?" + (u.rawQuery?.let { "$it&$tr" } ?: tr)
+        return "https://news-sky-com.translate.goog$path?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
     }
-    fun jinaUrl(url: String): String? = url.trim().replace(Regex("^https?://"), "").takeIf { it.isNotEmpty() }?.let { "https://r.jina.ai/http://$it" }
-    fun smryUrl(url: String) = "https://smry.ai/api/article/auto/stream?url=${enc(url)}&uiLocale=en"
-    fun waybackLookupUrl(url: String) = "https://archive.org/wayback/available?url=${enc(url)}"
+    fun jinaUrl(url: String): String? = RecoveryPolicy.recoveryUrl(url)
+        ?.replace(Regex("^https?://"), "")?.takeIf { it.isNotEmpty() }?.let { "https://r.jina.ai/http://$it" }
+    fun smryUrl(url: String): String? = RecoveryPolicy.recoveryUrl(url)
+        ?.let { "https://smry.ai/api/article/auto/stream?url=${enc(it)}&uiLocale=en" }
+    fun waybackLookupUrl(url: String): String? = RecoveryPolicy.recoveryUrl(url)
+        ?.let { "https://archive.org/wayback/available?url=${enc(it)}" }
 
     // Jina answers in Markdown: keep link labels, drop images, emphasis and heading marks.
     fun jinaText(body: String): String {
@@ -66,11 +198,20 @@ object FetchFallbacks {
     private fun plainToHtml(text: String) = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         .joinToString("") { "<p>" + it.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + "</p>" }
 
+    // One deadline bounds the whole recovery chain (iOS parity: 90 s): each
+    // request's call timeout shrinks to what is left, and an expired budget
+    // skips the remaining sources instead of chaining minutes of requests.
+    const val RECOVERY_DEADLINE_MS = 90_000L
+
     // Blocking: call on Dispatchers.IO. Returns reader HTML of 200+ plain chars, or null.
-    fun recover(http: OkHttpClient, url: String, ua: String): String? {
+    fun recover(http: OkHttpClient, url: String, ua: String, deadlineMs: Long = RECOVERY_DEADLINE_MS): String? {
+        val started = System.nanoTime()
+        fun remainingMs() = deadlineMs - (System.nanoTime() - started) / 1_000_000
         fun body(target: String?, accept: String = "text/html,application/xhtml+xml"): String? {
             target ?: return null
-            return try { http.newCall(Request.Builder().url(target).header("User-Agent", ua).header("Accept", accept).build()).execute().use { r ->
+            val left = remainingMs(); if (left <= 0) return null
+            val bounded = http.newBuilder().callTimeout(left, TimeUnit.MILLISECONDS).build()
+            return try { bounded.newCall(Request.Builder().url(target).header("User-Agent", ua).header("Accept", accept).build()).execute().use { r ->
                 if (!r.isSuccessful) null else r.body?.string()?.takeIf { it.isNotBlank() && !looksGated(it) } } } catch (_: Exception) { null }
         }
         fun ok(html: String) = html.takeIf { FullText.plainLength(it) >= 200 }
