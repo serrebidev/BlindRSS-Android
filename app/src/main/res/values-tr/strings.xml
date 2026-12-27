@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings">Ayarlar</string>
+    <string name="all_articles">Tüm Makaleler</string>
+    <string name="unread">Okunmamış</string>
+    <string name="read_articles">Okunmuş</string>
+    <string name="favorites">Favoriler</string>
+    <string name="video_search_title">Video Arama</string>
+    <string name="deleted_articles">Silinen Makaleler</string>
+    <string name="feeds_with_errors">Hatalı Beslemeler</string>
+    <string name="smart_folders">Akıllı Klasörler</string>
+    <string name="filter_rules">Filtre Kuralları</string>
+    <string name="add_feed">Besleme Ekle</string>
+    <string name="search">Ara</string>
+    <string name="article">Makale</string>
+    <string name="play">Oynat</string>
+    <string name="search_articles">Makalelerde ara</string>
+    <string name="category">Kategori</string>
+    <string name="subscribe">Abone Ol</string>
+    <string name="import_opml">OPML İçe Aktar</string>
+    <string name="export_opml">OPML Dışa Aktar</string>
+    <string name="video_search_all_sites">Tüm siteler</string>
+    <string name="check_for_updates">Güncellemeleri Denetle</string>
+    <string name="cancel">İptal</string>
+    <string name="title">Başlık</string>
+    <string name="author">Yazar</string>
+    <string name="date">Tarih</string>
+    <string name="article_text">Makale metni</string>
+    <string name="groups_io_api_key">Groups.io API anahtarı</string>
+    <string name="notifications">Bildirimler</string>
+    <string name="downloads">İndirmeler</string>
+    <string name="equalizer">Ekolayzer</string>
+    <string name="back_60_seconds">60 saniye geri</string>
+    <string name="forward_60_seconds">60 saniye ileri</string>
+    <string name="jump_to_time">Süreye Git</string>
+    <string name="invalid_time">Geçersiz süre. Örneğin 1:23:45, 1:23 veya 90 kullanın.</string>
+    <string name="report_issue_summary">Başlık</string>
+    <string name="report_issue_details">Açıklama</string>
+    <string name="notify_title_only_once">Birkaç besleme aynı haberi taşısa veya bir besleme onu yeniden yeni olarak bildirse bile bir makale başlığını yalnızca bir kez bildir</string>
+</resources>

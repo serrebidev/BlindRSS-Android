@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 LOCALES = {"de": "de", "es": "es", "fr": "fr", "hi": "hi", "it": "it",
            "ja": "ja", "nl": "nl", "nl_BE": "nl-rBE", "pl": "pl",
            "pt_BR": "pt-rBR", "pt_PT": "pt-rPT", "ru": "ru", "sv": "sv",
+           "tr": "tr",
            "zh_CN": "zh-rCN", "zh_TW": "zh-rTW"}
 
 def parse_po(path):
